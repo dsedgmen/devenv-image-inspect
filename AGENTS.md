@@ -31,9 +31,9 @@ Does **not** own AI keymaps, LSP, packaging Containerfiles, or registry pulls.
 
 ## Packaging
 
-Mirror devenv-ai-assistant packaging shape: `VERSION`, `scripts/rpm-version.sh`,
-`.copr/Makefile`, workflows (no Packit). Spec macros `devenv_fc_ver` / `devenv_fc_rel`.
-RPMs: `devenv-image-inspect`, `-neovim`, `-vim`. COPR rebuilds are manual.
+Mirror devenv-ai-assistant: `VERSION`, `scripts/rpm-version.sh`, `.copr/Makefile`,
+`.packit.yaml`, workflows. Spec macros `devenv_fc_ver` / `devenv_fc_rel`.
+RPMs: `devenv-image-inspect`, `-neovim`, `-vim`.
 
 ## Verify
 

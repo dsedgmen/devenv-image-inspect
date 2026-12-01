@@ -11,4 +11,4 @@ alwaysApply: true
 - Keep command names: ImageInspect, ImageMeta, ImageHistory, ImageFs, ImageExport.
 - Neovim module: `require("image-inspect")` + `setup()`.
 - Do not commit secrets. Pull remote images only after confirm / `--pull` / `DEVENV_IMAGE_PULL=1`.
-- Packaging: VERSION + scripts/rpm-version.sh + COPR make_srpm (manual rebuilds; no Packit/webhook); Requires skopeo.
+- Packaging: VERSION + scripts/rpm-version.sh + COPR make_srpm pattern; Requires skopeo.

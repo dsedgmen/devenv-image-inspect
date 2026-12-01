@@ -1,7 +1,6 @@
 # Release & version framework
 
-Used by GitHub Actions and COPR **manual** SCM builds (`.copr/Makefile`).
-No Packit jobs and no GitHub→COPR webhook auto-rebuild.
+Used by GitHub Actions, Packit, and **COPR webhooks** (`.copr/Makefile`).
 
 ## Channels
 
@@ -16,21 +15,14 @@ Baseline from [`VERSION`](VERSION).
 
 ## COPR
 
-Rebuilds are **manual** (webhook rebuild **off**; no Packit). Typical:
-
-```bash
-copr-cli build-package dsedgmen/devenv --name devenv-image-inspect
-```
-
-Package settings:
+Project webhook → this repo. Package settings:
 
 | Field | Value |
 |-------|--------|
 | SCM clone | `https://github.com/dsedgmen/devenv-image-inspect.git` |
 | Spec | `devenv-image-inspect.spec` |
-| Method | **make_srpm** (`.copr/Makefile`) |
-| Committish | `main` (or a tag when building a release) |
-| Webhook rebuild | **off** |
+| Method | **make_srpm** |
+| Auto-rebuild | on |
 
 RPMs: `devenv-image-inspect`, `devenv-image-inspect-neovim`, `devenv-image-inspect-vim`.
 
