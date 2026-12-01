@@ -71,14 +71,37 @@ function! s:json_decode(lines) abort
   endtry
 endfunction
 
-function! s:pick_tag(repo, local_tags, remote_tags) abort
+function! s:compose_ref(repo, choice) abort
+  if empty(a:choice)
+    return ''
+  endif
+  if a:choice[0] ==# '@'
+    return a:repo . a:choice
+  endif
+  if a:choice =~# '^sha256:'
+    return a:repo . '@' . a:choice
+  endif
+  return a:repo . ':' . a:choice
+endfunction
+
+function! s:pick_tag(repo, local_tags, local_digests, remote_tags) abort
   let l:labels = []
   let l:values = []
   let l:seen = {}
   for l:t in a:local_tags
-    call add(l:labels, l:t . ' (local)')
+    call add(l:labels, l:t . ' (local tag)')
     call add(l:values, l:t)
     let l:seen[l:t] = 1
+  endfor
+  for l:d in a:local_digests
+    let l:key = '@' . l:d
+    if !has_key(l:seen, l:key)
+      let l:short = substitute(l:d, '^sha256:', '', '')
+      let l:short = l:short[0:11]
+      call add(l:labels, '@' . l:short . '… (local digest)')
+      call add(l:values, l:key)
+      let l:seen[l:key] = 1
+    endif
   endfor
   for l:t in a:remote_tags
     if !has_key(l:seen, l:t)
@@ -88,14 +111,14 @@ function! s:pick_tag(repo, local_tags, remote_tags) abort
     endif
   endfor
   if empty(l:values)
-    echohl ErrorMsg | echomsg 'image-inspect: no tags for ' . a:repo | echohl None
+    echohl ErrorMsg | echomsg 'image-inspect: no tags/digests for ' . a:repo | echohl None
     return ''
   endif
   if len(l:values) == 1
     return l:values[0]
   endif
   if len(l:values) <= 30
-    let l:choices = ['Select tag for ' . a:repo . ':']
+    let l:choices = ['Select tag/digest for ' . a:repo . ':']
     let l:i = 0
     while l:i < len(l:labels)
       call add(l:choices, printf('%d. %s', l:i + 1, l:labels[l:i]))
@@ -107,11 +130,17 @@ function! s:pick_tag(repo, local_tags, remote_tags) abort
     endif
     return l:values[l:n - 1]
   endif
-  let l:default = get(a:local_tags, 0, 'latest')
-  return input('Tag for ' . a:repo . ': ', l:default)
+  let l:default = get(a:local_tags, 0, '')
+  if empty(l:default) && !empty(a:local_digests)
+    let l:default = '@' . a:local_digests[0]
+  endif
+  if empty(l:default)
+    let l:default = 'latest'
+  endif
+  return input('Tag or @digest for ' . a:repo . ': ', l:default)
 endfunction
 
-" Resolve ref, pick tag if needed, confirm remote pull. Returns local ref or ''.
+" Resolve ref, pick tag/digest if needed, confirm remote pull. Returns local ref or ''.
 function! image_inspect#ensure_ref(...) abort
   let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
   if empty(l:ref)
@@ -122,16 +151,26 @@ function! image_inspect#ensure_ref(...) abort
     return ''
   endif
   if !get(l:st, 'Explicit', 0)
-    echomsg 'image-inspect: checking tags for ' . l:st.Repository . '…'
-    let l:taginfo = s:json_decode(s:run('tags --json ' . s:shellesc(l:st.Repository)))
-    if empty(l:taginfo)
+    let l:local_tags = get(l:st, 'LocalTags', [])
+    let l:local_digests = get(l:st, 'LocalDigests', [])
+    let l:remote_tags = []
+    if empty(l:local_tags) && empty(l:local_digests)
+      echomsg 'image-inspect: checking remote tags for ' . l:st.Repository . '…'
+      let l:taginfo = s:json_decode(s:run('tags --json ' . s:shellesc(l:st.Repository)))
+      if empty(l:taginfo)
+        return ''
+      endif
+      let l:local_tags = get(l:taginfo, 'LocalTags', l:local_tags)
+      let l:local_digests = get(l:taginfo, 'LocalDigests', l:local_digests)
+      let l:remote_tags = get(l:taginfo, 'RemoteTags', [])
+    else
+      echomsg 'image-inspect: selecting local tag/digest for ' . l:st.Repository . '…'
+    endif
+    let l:choice = s:pick_tag(l:st.Repository, l:local_tags, l:local_digests, l:remote_tags)
+    if empty(l:choice)
       return ''
     endif
-    let l:tag = s:pick_tag(l:st.Repository, get(l:taginfo, 'LocalTags', []), get(l:taginfo, 'RemoteTags', []))
-    if empty(l:tag)
-      return ''
-    endif
-    let l:ref = l:st.Repository . ':' . l:tag
+    let l:ref = s:compose_ref(l:st.Repository, l:choice)
     let l:st = s:json_decode(s:run('--no-remote-tags status ' . s:shellesc(l:ref)))
     if empty(l:st)
       return ''
@@ -152,6 +191,51 @@ function! image_inspect#ensure_ref(...) abort
   return l:out[-1]
 endfunction
 
+function! s:sanitize_lines(lines) abort
+  let l:out = []
+  for l:line in a:lines
+    let l:line = substitute(l:line, "\r\n", "\n", 'g')
+    let l:line = substitute(l:line, "\r", "\n", 'g')
+    if stridx(l:line, "\n") >= 0
+      call extend(l:out, split(l:line, "\n", 1))
+    else
+      call add(l:out, l:line)
+    endif
+  endfor
+  return l:out
+endfunction
+
+function! s:is_binary_content(lines) abort
+  let l:n = min([len(a:lines), 80])
+  let l:i = 0
+  let l:nonprint = 0
+  let l:total = 0
+  while l:i < l:n
+    let l:line = a:lines[l:i]
+    if stridx(l:line, "\n") >= 0
+      " already split elsewhere; still scan bytes
+    endif
+    let l:j = 0
+    while l:j < strlen(l:line)
+      let l:b = char2nr(l:line[l:j])
+      let l:total += 1
+      if l:b < 32 || l:b == 127
+        let l:nonprint += 1
+      endif
+      let l:j += 1
+    endwhile
+    let l:i += 1
+  endwhile
+  return l:total > 0 && (l:nonprint * 1.0 / l:total) > 0.10
+endfunction
+
+function! s:file_body_lines(content) abort
+  if s:is_binary_content(a:content)
+    return ['(binary file — contents not shown)', '(' . len(a:content) . ' line chunks from CLI)']
+  endif
+  return a:content
+endfunction
+
 function! s:open_buf(name, lines, filetype) abort
   execute 'silent! botright new' fnameescape(a:name)
   setlocal buftype=nofile bufhidden=wipe noswapfile nobuflisted nowrap
@@ -159,7 +243,7 @@ function! s:open_buf(name, lines, filetype) abort
     execute 'setlocal filetype=' . a:filetype
   endif
   setlocal modifiable
-  call setline(1, a:lines)
+  call setline(1, s:sanitize_lines(a:lines))
   setlocal nomodifiable
   nnoremap <buffer> <silent> q :close<CR>
 endfunction
@@ -232,7 +316,7 @@ function! s:set_browser_lines(lines, ref, path, mode, return_path, query, layer)
   call s:ensure_browser()
   setlocal modifiable
   call deletebufline('%', 1, '$')
-  call setline(1, a:lines)
+  call setline(1, s:sanitize_lines(a:lines))
   setlocal nomodifiable
   let b:image_inspect_ref = a:ref
   let b:image_inspect_path = a:path
@@ -329,7 +413,7 @@ function! s:render_file(ref, path, return_path) abort
         \ '# -/h back  s search  L layers  q quit',
         \ '',
         \ ]
-  call s:set_browser_lines(l:hdr + l:content, a:ref, a:path, 'file', a:return_path, '', '')
+  call s:set_browser_lines(l:hdr + s:file_body_lines(l:content), a:ref, a:path, 'file', a:return_path, '', '')
   let b:image_inspect_targets = []
   let b:image_inspect_body_start = len(l:hdr) + 1
 endfunction
@@ -434,7 +518,7 @@ function! s:render_layer_file(ref, layer, path, return_path) abort
         \ '# -/h back  L layers  F merged  q quit',
         \ '',
         \ ]
-  call s:set_browser_lines(l:hdr + l:content, a:ref, a:path, 'layer-file', a:return_path, '', a:layer)
+  call s:set_browser_lines(l:hdr + s:file_body_lines(l:content), a:ref, a:path, 'layer-file', a:return_path, '', a:layer)
   let b:image_inspect_targets = []
   let b:image_inspect_body_start = len(l:hdr) + 1
 endfunction

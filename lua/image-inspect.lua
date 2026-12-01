@@ -76,14 +76,37 @@ local function decode_json(lines)
   return data
 end
 
-local function pick_tag(repo, local_tags, remote_tags)
+local function compose_ref(repo, choice)
+  if not choice or choice == "" then
+    return nil
+  end
+  if choice:sub(1, 1) == "@" then
+    return repo .. choice
+  end
+  if choice:match("^sha256:") then
+    return repo .. "@" .. choice
+  end
+  return repo .. ":" .. choice
+end
+
+-- choice is tag, sha256:…, or @sha256:…
+local function pick_tag(repo, local_tags, local_digests, remote_tags)
   local labels = {}
   local values = {}
   local seen = {}
   for _, t in ipairs(local_tags or {}) do
-    table.insert(labels, t .. " (local)")
+    table.insert(labels, t .. " (local tag)")
     table.insert(values, t)
     seen[t] = true
+  end
+  for _, d in ipairs(local_digests or {}) do
+    local key = "@" .. d
+    if not seen[key] then
+      local short = d:gsub("^sha256:", ""):sub(1, 12)
+      table.insert(labels, "@" .. short .. "… (local digest)")
+      table.insert(values, key)
+      seen[key] = true
+    end
   end
   for _, t in ipairs(remote_tags or {}) do
     if not seen[t] then
@@ -93,14 +116,14 @@ local function pick_tag(repo, local_tags, remote_tags)
     end
   end
   if #values == 0 then
-    vim.notify("image-inspect: no tags for " .. repo, vim.log.levels.ERROR)
+    vim.notify("image-inspect: no tags/digests for " .. repo, vim.log.levels.ERROR)
     return nil
   end
   if #values == 1 then
     return values[1]
   end
   if #values <= 30 then
-    local choices = { "Select tag for " .. repo .. ":" }
+    local choices = { "Select tag/digest for " .. repo .. ":" }
     for i, label in ipairs(labels) do
       table.insert(choices, string.format("%d. %s", i, label))
     end
@@ -110,15 +133,17 @@ local function pick_tag(repo, local_tags, remote_tags)
     end
     return values[n]
   end
-  local default = (local_tags and local_tags[1]) or "latest"
-  local chosen = vim.fn.input("Tag for " .. repo .. ": ", default)
+  local default = (local_tags and local_tags[1])
+    or (local_digests and local_digests[1] and ("@" .. local_digests[1]))
+    or "latest"
+  local chosen = vim.fn.input("Tag or @digest for " .. repo .. ": ", default)
   if chosen == nil or chosen == "" then
     return nil
   end
   return chosen
 end
 
--- Resolve ref, optionally pick a tag, confirm remote pull. Returns local ref or nil.
+-- Resolve ref, optionally pick a tag/digest, confirm remote pull. Returns local ref or nil.
 local function ensure_ref(ref)
   ref = resolve_ref(ref)
   if not ref or ref == "" then
@@ -131,16 +156,30 @@ local function ensure_ref(ref)
   end
 
   if not st.Explicit then
-    vim.notify("image-inspect: checking tags for " .. st.Repository .. "…", vim.log.levels.INFO)
-    local taginfo = decode_json(run({ "tags", "--json", st.Repository }))
-    if not taginfo then
+    local local_tags = st.LocalTags or {}
+    local local_digests = st.LocalDigests or {}
+    local remote_tags = {}
+    -- Prefer local tags/digests; only hit the registry if nothing local.
+    if #local_tags == 0 and #local_digests == 0 then
+      vim.notify("image-inspect: checking remote tags for " .. st.Repository .. "…", vim.log.levels.INFO)
+      local taginfo = decode_json(run({ "tags", "--json", st.Repository }))
+      if not taginfo then
+        return nil
+      end
+      local_tags = taginfo.LocalTags or local_tags
+      local_digests = taginfo.LocalDigests or local_digests
+      remote_tags = taginfo.RemoteTags or {}
+    else
+      vim.notify("image-inspect: selecting local tag/digest for " .. st.Repository .. "…", vim.log.levels.INFO)
+    end
+    local choice = pick_tag(st.Repository, local_tags, local_digests, remote_tags)
+    if not choice then
       return nil
     end
-    local tag = pick_tag(st.Repository, taginfo.LocalTags, taginfo.RemoteTags)
-    if not tag then
+    ref = compose_ref(st.Repository, choice)
+    if not ref then
       return nil
     end
-    ref = st.Repository .. ":" .. tag
     st = decode_json(run({ "--no-remote-tags", "status", ref }))
     if not st then
       return nil
@@ -167,6 +206,57 @@ local function ensure_ref(ref)
   return out[#out] ~= nil and out[#out] ~= "" and out[#out] or ref
 end
 
+-- nvim_buf_set_lines forbids embedded NL/CR; binary/CLI output can introduce them.
+local function sanitize_buffer_lines(lines)
+  local out = {}
+  for _, line in ipairs(lines or {}) do
+    if type(line) ~= "string" then
+      line = tostring(line)
+    end
+    line = line:gsub("\r\n", "\n"):gsub("\r", "\n")
+    if line:find("\n", 1, true) then
+      for _, part in ipairs(vim.split(line, "\n", { plain = true })) do
+        table.insert(out, part)
+      end
+    else
+      table.insert(out, line)
+    end
+  end
+  return out
+end
+
+local function is_binary_content(lines)
+  local n = math.min(#lines, 80)
+  local nonprint = 0
+  local total = 0
+  for i = 1, n do
+    local line = lines[i] or ""
+    if line:find("\0", 1, true) then
+      return true
+    end
+    for j = 1, #line do
+      local b = line:byte(j)
+      total = total + 1
+      -- allow tab/lf already stripped; flag other controls + DEL
+      if b < 32 or b == 127 then
+        nonprint = nonprint + 1
+      end
+    end
+  end
+  return total > 0 and (nonprint / total) > 0.10
+end
+
+local function file_body_lines(content)
+  content = content or {}
+  if is_binary_content(content) then
+    return {
+      "(binary file — contents not shown)",
+      string.format("(%d line chunks from CLI)", #content),
+    }
+  end
+  return content
+end
+
 local function open_buf(name, lines, filetype)
   vim.cmd("silent! botright new " .. vim.fn.fnameescape(name))
   local buf = vim.api.nvim_get_current_buf()
@@ -175,7 +265,7 @@ local function open_buf(name, lines, filetype)
   vim.bo[buf].swapfile = false
   vim.bo[buf].buflisted = false
   vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, sanitize_buffer_lines(lines))
   vim.bo[buf].modifiable = false
   if filetype and filetype ~= "" then
     vim.bo[buf].filetype = filetype
@@ -309,6 +399,7 @@ end
 local function set_browser_lines(lines, opts)
   opts = opts or {}
   local buf = ensure_browser()
+  lines = sanitize_buffer_lines(lines)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -431,7 +522,7 @@ local function render_file(ref, path, return_path)
     "# -/h back  s search  L layers  q quit",
     "",
   }
-  for _, l in ipairs(content) do
+  for _, l in ipairs(file_body_lines(content)) do
     table.insert(lines, l)
   end
   local buf = set_browser_lines(lines, {
@@ -579,7 +670,7 @@ local function render_layer_file(ref, layer, path, return_path)
     "# -/h back  L layers  F merged  q quit",
     "",
   }
-  for _, l in ipairs(content) do
+  for _, l in ipairs(file_body_lines(content)) do
     table.insert(lines, l)
   end
   local buf = set_browser_lines(lines, {
