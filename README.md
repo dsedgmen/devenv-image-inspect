@@ -7,7 +7,9 @@
 [![GitHub release](https://img.shields.io/github/v/release/dsedgmen/devenv-image-inspect?include_prereleases)](https://github.com/dsedgmen/devenv-image-inspect/releases)
 
 Browse and export **container image** metadata, build history, and filesystem
-from **Vim** and **Neovim**. Podman-first (docker fallback).
+from **Vim** and **Neovim**. Podman-first (docker fallback). Filesystem browse,
+search, and export use **skopeo** to copy a local image to an OCI layout, then
+`devenv-image-merge-layers` flattens layers (with whiteouts) — no container run.
 
 ## Commands
 
@@ -33,8 +35,17 @@ devenv-image-inspect layer-fs fedora:latest 0 /etc
 devenv-image-inspect layer-find fedora:latest 0 os-release
 devenv-image-inspect layer-cat fedora:latest 0 /etc/os-release
 devenv-image-inspect cat fedora:latest /etc/os-release
+devenv-image-inspect merge fedora:latest ./out-rootfs
 devenv-image-inspect export fedora:latest ./out
+devenv-image-inspect tags quay.io/centos/centos
+devenv-image-inspect status fedora:40
+devenv-image-inspect --pull meta alpine:3.20
 ```
+
+Requires **skopeo** plus **podman** (preferred) or **docker**. Commands try the
+local store first; if a tag is omitted they list local/remote tags; if the image
+is missing locally they ask before pulling (`--pull` / `-y` / `DEVENV_IMAGE_PULL=1`
+skips the prompt).
 
 ## Keymaps (default)
 
@@ -61,7 +72,8 @@ Browser buffer (one reusable pane; merged fs or layers):
 | `R` | Refresh |
 | `q` | Close browser |
 
-Layer extract is cached under `~/.cache/devenv-image-inspect/layers/` (override with `DEVENV_IMAGE_LAYER_CACHE`).
+OCI copy + merged rootfs are cached under `~/.cache/devenv-image-inspect/layers/<id>/{oci,rootfs}`
+(override with `DEVENV_IMAGE_LAYER_CACHE`).
 
 Disable with `let g:image_inspect_map_keys = 0` (Vim) or
 `require("image-inspect").setup({ map_keys = false })` (Neovim).

@@ -15,12 +15,15 @@ BuildRequires:  coreutils
 
 Requires:       bash
 Requires:       python3
+Requires:       skopeo
 Recommends:     podman
 
 %description
 CLI and shared sources to inspect local container images: metadata,
 build history / recovered Dockerfile, filesystem browse, and full
-export (meta.json, history, rootfs). Podman-first; docker fallback.
+export (meta.json, history, rootfs). Uses skopeo to copy local images
+to an OCI layout and merges layers without running containers.
+Podman-first (docker fallback) for image identity/history.
 
 Install devenv-image-inspect-neovim and/or devenv-image-inspect-vim
 for editor integration.
@@ -54,9 +57,11 @@ Loads image-inspect via vimfiles plugin (usr/share/vim/vimfiles/plugin/).
 %install
 install -d %{buildroot}%{_bindir}
 install -m 0755 bin/devenv-image-inspect %{buildroot}%{_bindir}/devenv-image-inspect
+install -m 0755 bin/devenv-image-merge-layers %{buildroot}%{_bindir}/devenv-image-merge-layers
 
 install -d %{buildroot}%{_datadir}/devenv-image-inspect/{bin,plugin,autoload,lua,rpm}
 install -m 0755 bin/devenv-image-inspect %{buildroot}%{_datadir}/devenv-image-inspect/bin/devenv-image-inspect
+install -m 0755 bin/devenv-image-merge-layers %{buildroot}%{_datadir}/devenv-image-inspect/bin/devenv-image-merge-layers
 install -m 0644 plugin/image-inspect.vim %{buildroot}%{_datadir}/devenv-image-inspect/plugin/image-inspect.vim
 install -m 0644 autoload/image_inspect.vim %{buildroot}%{_datadir}/devenv-image-inspect/autoload/image_inspect.vim
 install -m 0644 lua/image-inspect.lua %{buildroot}%{_datadir}/devenv-image-inspect/lua/image-inspect.lua
@@ -82,6 +87,7 @@ install -m 0644 autoload/image_inspect.vim \
 %license LICENSE
 %doc README.md QUICKREF.txt
 %{_bindir}/devenv-image-inspect
+%{_bindir}/devenv-image-merge-layers
 %dir %{_datadir}/devenv-image-inspect
 %{_datadir}/devenv-image-inspect/
 

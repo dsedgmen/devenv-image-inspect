@@ -1,34 +1,45 @@
 #!/usr/bin/env bash
 # devenv-image-inspect — browse/export container image metadata, history, filesystem.
-# Podman-first; falls back to docker.
+# Podman-first for local image identity; skopeo for OCI copy (no container run).
 set -euo pipefail
 
 PROG="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FS_MAXDEPTH="${DEVENV_IMAGE_FS_MAXDEPTH:-2}"
 FIND_LIMIT="${DEVENV_IMAGE_FIND_LIMIT:-2000}"
 LAYER_CACHE_ROOT="${DEVENV_IMAGE_LAYER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/devenv-image-inspect/layers}"
 
 usage() {
   cat <<EOF
-Usage: $PROG <command> <image-ref> [args...]
+Usage: $PROG [options] <command> <image-ref> [args...]
+
+Options:
+  --pull, -y, --yes       Pull from remote without prompting when missing locally
+  --no-remote-tags        Do not query the registry for tags (local only)
 
 Commands:
   meta <ref>              Image config/labels/env (pretty JSON)
   history <ref>           Layer history + Dockerfile.recovered text
-  fs <ref> [path] [depth] Directory listing (default /, depth $FS_MAXDEPTH)
-  find <ref> <pattern> [path]  Search paths (iname, default path /, max $FIND_LIMIT)
-  cat <ref> <path>        File contents from image
+  fs <ref> [path] [depth] Directory listing (merged rootfs, default depth $FS_MAXDEPTH)
+  find <ref> <pattern> [path]  Search merged rootfs (iname, max $FIND_LIMIT)
+  cat <ref> <path>        File contents from merged rootfs
   layers <ref>            List filesystem layers (index, digest, size, created_by)
   layer-fs <ref> <idx> [path] [depth]  Browse one layer (0=base)
   layer-find <ref> <idx> <pattern> [path]  Search within one layer
   layer-cat <ref> <idx> <path>  Read a file from one layer
+  merge <ref> [outdir]    Flatten layers to rootfs via skopeo + merge helper
   export <ref> <outdir>   Write meta.json, history.txt, Dockerfile.recovered, rootfs/
+  tags <ref>              List local + remote tags for a repository
+  status <ref>            JSON: local/remote availability and tags
+  pull <ref>              Pull image from registry into local store
+  resolve <ref>           Ensure image is local (prompt/tag/--pull); print final ref
 
 Environment:
   DEVENV_IMAGE_ENGINE       Force engine: podman | docker
   DEVENV_IMAGE_FS_MAXDEPTH  Max find depth for fs (default 2)
   DEVENV_IMAGE_FIND_LIMIT   Max find matches (default 2000)
-  DEVENV_IMAGE_LAYER_CACHE  Layer extract cache root
+  DEVENV_IMAGE_LAYER_CACHE  skopeo OCI + merged rootfs cache root
+  DEVENV_IMAGE_PULL=1       Same as --pull (non-interactive pull OK)
 EOF
 }
 
@@ -37,9 +48,12 @@ die() {
   exit 1
 }
 
-# Lazily resolved so --help works without podman/docker (CI syntax jobs).
-# Must be set via ensure_engine in the current shell (not only in $(...); that is a subshell).
 ENGINE=""
+AUTO_PULL=0
+NO_REMOTE_TAGS=0
+if [[ "${DEVENV_IMAGE_PULL:-}" == "1" || "${DEVENV_IMAGE_PULL:-}" == "true" || "${DEVENV_IMAGE_PULL:-}" == "yes" ]]; then
+  AUTO_PULL=1
+fi
 
 resolve_engine() {
   if [[ -n "${DEVENV_IMAGE_ENGINE:-}" ]]; then
@@ -63,26 +77,450 @@ ensure_engine() {
   fi
 }
 
+require_skopeo() {
+  command -v skopeo >/dev/null 2>&1 || die "skopeo not found on PATH (required)"
+}
+
 require_ref() {
   [[ -n "${1:-}" ]] || die "image ref required"
 }
 
-require_image() {
+is_tty() {
+  [[ -t 0 && -t 2 ]]
+}
+
+# True if ref includes an explicit tag or digest (not host:port alone).
+ref_is_explicit() {
+  local ref="$1"
+  [[ "$ref" == *@* ]] && return 0
+  local last="${ref##*/}"
+  [[ "$last" == *:* ]]
+}
+
+ref_repository() {
+  local ref="$1"
+  ref="${ref%%@*}"
+  local last="${ref##*/}"
+  if [[ "$last" == *:* ]]; then
+    echo "${ref%:*}"
+  else
+    echo "$ref"
+  fi
+}
+
+ref_tag() {
+  local ref="$1"
+  [[ "$ref" == *@* ]] && return 0
+  local last="${ref##*/}"
+  if [[ "$last" == *:* ]]; then
+    echo "${last#*:}"
+  fi
+}
+
+image_is_local() {
   local ref="$1"
   ensure_engine
-  if ! "$ENGINE" image inspect "$ref" >/dev/null 2>&1; then
-    die "image not found locally: $ref (pull it first)"
+  "$ENGINE" image inspect "$ref" >/dev/null 2>&1
+}
+
+# Local tags for a repository name (exact Repository match).
+local_tags_for_repo() {
+  local repo="$1"
+  ensure_engine
+  "$ENGINE" images --format '{{.Repository}}\t{{.Tag}}' 2>/dev/null \
+    | awk -v r="$repo" 'BEGIN{FS="\t"} $1==r && $2!="" && $2!="<none>" {print $2}' \
+    | sort -u
+}
+
+# Remote tags via skopeo (docker transport). Prints tags one per line; empty on failure.
+remote_tags_for_repo() {
+  local repo="$1"
+  local json
+  [[ "$NO_REMOTE_TAGS" -eq 1 ]] && return 0
+  require_skopeo
+  json="$(skopeo list-tags "docker://${repo}" 2>/dev/null)" || return 0
+  TAGS_JSON="$json" python3 - <<'PY'
+import json, os
+data = json.loads(os.environ["TAGS_JSON"])
+for t in data.get("Tags") or []:
+    print(t)
+PY
+}
+
+confirm_yes() {
+  local prompt="$1"
+  local ans
+  if [[ "$AUTO_PULL" -eq 1 ]]; then
+    return 0
   fi
+  if ! is_tty; then
+    return 1
+  fi
+  read -r -p "$prompt [y/N] " ans || return 1
+  [[ "$ans" == "y" || "$ans" == "Y" || "$ans" == "yes" || "$ans" == "YES" ]]
+}
+
+pull_image() {
+  local ref="$1"
+  ensure_engine
+  echo "$PROG: pulling $ref …" >&2
+  "$ENGINE" pull "$ref" || die "pull failed: $ref"
+  image_is_local "$ref" || die "pull reported success but image still missing: $ref"
+}
+
+# Prompt for a tag when ref has none. Prints chosen tag.
+pick_tag() {
+  local repo="$1"
+  local -a local_tags=()
+  local -a remote_tags=()
+  local t line chosen
+  mapfile -t local_tags < <(local_tags_for_repo "$repo")
+  mapfile -t remote_tags < <(remote_tags_for_repo "$repo")
+
+  echo "$PROG: no tag specified for $repo" >&2
+  if ((${#local_tags[@]})); then
+    echo "$PROG: local tags:" >&2
+    for t in "${local_tags[@]}"; do
+      echo "  - $t (local)" >&2
+    done
+  else
+    echo "$PROG: no local tags for $repo" >&2
+  fi
+  if ((${#remote_tags[@]})); then
+    echo "$PROG: remote tags (showing up to 40):" >&2
+    local i=0
+    for t in "${remote_tags[@]}"; do
+      # skip tags already shown as local
+      local skip=0
+      for lt in "${local_tags[@]+"${local_tags[@]}"}"; do
+        [[ "$lt" == "$t" ]] && skip=1 && break
+      done
+      [[ "$skip" -eq 1 ]] && continue
+      echo "  - $t" >&2
+      i=$((i + 1))
+      [[ "$i" -ge 40 ]] && echo "  … ($(( ${#remote_tags[@]} - i )) more via: $PROG tags $repo)" >&2 && break
+    done
+  elif [[ "$NO_REMOTE_TAGS" -eq 0 ]]; then
+    echo "$PROG: could not list remote tags (offline, private, or unknown repo)" >&2
+  fi
+
+  if ! is_tty; then
+    if ((${#local_tags[@]} == 1)); then
+      echo "${local_tags[0]}"
+      return 0
+    fi
+    die "specify a tag (e.g. ${repo}:<tag>); list with: $PROG tags $repo"
+  fi
+
+  local default=""
+  if ((${#local_tags[@]} == 1)); then
+    default="${local_tags[0]}"
+  elif printf '%s\n' "${local_tags[@]+"${local_tags[@]}"}" | grep -qx latest; then
+    default="latest"
+  elif printf '%s\n' "${remote_tags[@]+"${remote_tags[@]}"}" | grep -qx latest; then
+    default="latest"
+  fi
+
+  if [[ -n "$default" ]]; then
+    read -r -p "$PROG: tag to use [${default}]: " chosen || die "cancelled"
+    chosen="${chosen:-$default}"
+  else
+    read -r -p "$PROG: tag to use: " chosen || die "cancelled"
+  fi
+  [[ -n "$chosen" ]] || die "tag required"
+  echo "$chosen"
+}
+
+# Ensure ref is present locally; may prompt for tag/pull. Prints final ref.
+resolve_to_local_image() {
+  local ref="$1"
+  local repo tag chosen
+  require_ref "$ref"
+  ensure_engine
+
+  if ref_is_explicit "$ref"; then
+    if image_is_local "$ref"; then
+      echo "$ref"
+      return 0
+    fi
+    if confirm_yes "$PROG: '$ref' not found locally. Pull from registry?"; then
+      pull_image "$ref"
+      echo "$ref"
+      return 0
+    fi
+    die "image not found locally: $ref (re-run with --pull, or: $PROG pull $ref)"
+  fi
+
+  # Untagged: list local/remote tags and select (never silently assume :latest on a TTY).
+  repo="$(ref_repository "$ref")"
+  if ! is_tty; then
+    local -a local_tags=()
+    mapfile -t local_tags < <(local_tags_for_repo "$repo")
+    if ((${#local_tags[@]} == 1)); then
+      chosen="${repo}:${local_tags[0]}"
+    elif image_is_local "${repo}:latest"; then
+      chosen="${repo}:latest"
+    elif image_is_local "$ref"; then
+      chosen="$ref"
+    else
+      die "specify a tag (e.g. ${repo}:<tag>); list with: $PROG tags $repo"
+    fi
+  else
+    tag="$(pick_tag "$repo")"
+    chosen="${repo}:${tag}"
+  fi
+
+  if image_is_local "$chosen"; then
+    echo "$chosen"
+    return 0
+  fi
+  if confirm_yes "$PROG: '$chosen' not found locally. Pull from registry?"; then
+    pull_image "$chosen"
+    echo "$chosen"
+    return 0
+  fi
+  die "image not found locally: $chosen (re-run with --pull, or: $PROG pull $chosen)"
 }
 
 safe_name() {
   echo "$1" | tr '/:' '__' | tr -cd '[:alnum:]._-' | cut -c1-64
 }
 
+merge_helper() {
+  local helper=""
+  local c
+  for c in \
+    "${SCRIPT_DIR}/devenv-image-merge-layers" \
+    "${DEVENV_IMAGE_INSPECT_DIR:-}/bin/devenv-image-merge-layers" \
+    "$HOME/.local/bin/devenv-image-merge-layers" \
+    "/usr/bin/devenv-image-merge-layers" \
+    "/usr/share/devenv-image-inspect/bin/devenv-image-merge-layers"; do
+    [[ -n "$c" && -x "$c" ]] || continue
+    helper="$c"
+    break
+  done
+  [[ -n "$helper" ]] || die "devenv-image-merge-layers helper not found"
+  echo "$helper"
+}
+
+image_id() {
+  local ref="$1"
+  local id
+  id="$("$ENGINE" image inspect -f '{{.Id}}' "$ref")"
+  id="${id#sha256:}"
+  echo "$id"
+}
+
+# skopeo source for a locally stored image (never pulls).
+skopeo_source() {
+  local ref="$1"
+  ensure_engine
+  if [[ "$ENGINE" == "podman" ]]; then
+    echo "containers-storage:${ref}"
+  else
+    echo "docker-daemon:${ref}"
+  fi
+}
+
+layer_cache_dir() {
+  local ref="$1"
+  echo "$LAYER_CACHE_ROOT/$(image_id "$ref")"
+}
+
+# Copy image to OCI layout with skopeo (cached by image id). Prints cache dir.
+ensure_oci_cache() {
+  local ref="$1"
+  require_skopeo
+  local dir oci
+  dir="$(layer_cache_dir "$ref")"
+  oci="${dir}/oci"
+  if [[ -f "${dir}/.oci-ready" && -f "${oci}/index.json" ]]; then
+    echo "$dir"
+    return
+  fi
+  mkdir -p "$oci"
+  echo "$PROG: skopeo copy $ref → ${oci} (first time may take a while)" >&2
+  skopeo copy "$(skopeo_source "$ref")" "oci:${oci}:img" >/dev/null ||
+    die "skopeo copy failed for $ref"
+  [[ -f "${oci}/index.json" ]] || die "skopeo copy produced no OCI index"
+  : >"${dir}/.oci-ready"
+  rm -f "${dir}/.merge-ready"
+  echo "$dir"
+}
+
+# Flatten OCI layers into cache/rootfs. Prints rootfs path.
+ensure_merged_rootfs() {
+  local ref="$1"
+  local dir oci rootfs helper
+  dir="$(ensure_oci_cache "$ref")"
+  oci="${dir}/oci"
+  rootfs="${dir}/rootfs"
+  if [[ -f "${dir}/.merge-ready" && -d "$rootfs" ]]; then
+    echo "$rootfs"
+    return
+  fi
+  helper="$(merge_helper)"
+  echo "$PROG: merging layers → ${rootfs}" >&2
+  "$helper" --oci "$oci" --out "$rootfs" --tag img >/dev/null ||
+    die "failed to merge layers for $ref"
+  : >"${dir}/.merge-ready"
+  echo "$rootfs"
+}
+
+oci_layer_blob() {
+  local dir="$1"
+  local idx="$2"
+  python3 - "$dir/oci" "$idx" <<'PY'
+import json, os, sys
+oci, idx_s = sys.argv[1], sys.argv[2]
+try:
+    idx = int(idx_s)
+except ValueError:
+    sys.stderr.write("layer index must be an integer\n")
+    sys.exit(2)
+index = json.load(open(os.path.join(oci, "index.json")))
+descs = index.get("manifests") or []
+if not descs:
+    sys.stderr.write("OCI index has no manifests\n")
+    sys.exit(2)
+digest = descs[0]["digest"]
+man_path = os.path.join(oci, "blobs", "sha256", digest[len("sha256:"):])
+man = json.load(open(man_path))
+if "layers" not in man and "manifests" in man:
+    inner = man["manifests"][0]
+    man = json.load(open(os.path.join(oci, "blobs", "sha256", inner["digest"][len("sha256:"):])))
+layers = man.get("layers") or []
+if idx < 0 or idx >= len(layers):
+    sys.stderr.write(f"layer index out of range: {idx} (0..{max(len(layers)-1,0)})\n")
+    sys.exit(2)
+ld = layers[idx]["digest"]
+path = os.path.join(oci, "blobs", "sha256", ld[len("sha256:"):])
+if not os.path.isfile(path):
+    sys.stderr.write(f"layer blob missing: {path}\n")
+    sys.exit(2)
+print(path)
+PY
+}
+
+cmd_tags() {
+  local ref="$1"
+  local repo
+  local as_json=0
+  require_ref "$ref"
+  if [[ "$ref" == "--json" ]]; then
+    as_json=1
+    ref="${2:-}"
+    require_ref "$ref"
+  elif [[ "${2:-}" == "--json" ]]; then
+    as_json=1
+  fi
+  ensure_engine
+  repo="$(ref_repository "$ref")"
+  local -a local_tags=() remote_tags=()
+  mapfile -t local_tags < <(local_tags_for_repo "$repo")
+  mapfile -t remote_tags < <(remote_tags_for_repo "$repo")
+  if [[ "$as_json" -eq 1 ]]; then
+    LOCAL_TAGS="$(printf '%s\n' "${local_tags[@]+"${local_tags[@]}"}")" \
+    REMOTE_TAGS="$(printf '%s\n' "${remote_tags[@]+"${remote_tags[@]}"}")" \
+    REPO="$repo" python3 - <<'PY'
+import json, os
+def split(s):
+    return [x for x in (s or "").splitlines() if x]
+print(json.dumps({
+    "Repository": os.environ["REPO"],
+    "LocalTags": split(os.environ.get("LOCAL_TAGS")),
+    "RemoteTags": split(os.environ.get("REMOTE_TAGS")),
+}, indent=2))
+PY
+    return
+  fi
+  echo "Repository: $repo"
+  echo "Local tags:"
+  if ((${#local_tags[@]})); then
+    printf '  %s\n' "${local_tags[@]}"
+  else
+    echo "  (none)"
+  fi
+  echo "Remote tags:"
+  if ((${#remote_tags[@]})); then
+    printf '  %s\n' "${remote_tags[@]}"
+  else
+    echo "  (none or unavailable)"
+  fi
+}
+
+cmd_status() {
+  local ref="$1"
+  local repo tag digest explicit=false local_present=false
+  require_ref "$ref"
+  ensure_engine
+  repo="$(ref_repository "$ref")"
+  tag="$(ref_tag "$ref" || true)"
+  digest=""
+  if [[ "$ref" == *@* ]]; then
+    digest="${ref#*@}"
+    explicit=true
+  elif ref_is_explicit "$ref"; then
+    explicit=true
+  fi
+  if image_is_local "$ref"; then
+    local_present=true
+  elif [[ -n "$tag" ]] && image_is_local "${repo}:${tag}"; then
+    local_present=true
+    ref="${repo}:${tag}"
+  fi
+  local -a local_tags=() remote_tags=()
+  mapfile -t local_tags < <(local_tags_for_repo "$repo")
+  mapfile -t remote_tags < <(remote_tags_for_repo "$repo")
+  REF="$ref" REPO="$repo" TAG="$tag" DIGEST="$digest" EXPLICIT="$explicit" LOCAL="$local_present" \
+  LOCAL_TAGS="$(printf '%s\n' "${local_tags[@]+"${local_tags[@]}"}")" \
+  REMOTE_TAGS="$(printf '%s\n' "${remote_tags[@]+"${remote_tags[@]}"}")" \
+  python3 - <<'PY'
+import json, os
+def split(s):
+    return [x for x in (s or "").splitlines() if x]
+print(json.dumps({
+    "Ref": os.environ["REF"],
+    "Repository": os.environ["REPO"],
+    "Tag": os.environ.get("TAG") or "",
+    "Digest": os.environ.get("DIGEST") or "",
+    "Explicit": os.environ["EXPLICIT"] == "true",
+    "Local": os.environ["LOCAL"] == "true",
+    "LocalTags": split(os.environ.get("LOCAL_TAGS")),
+    "RemoteTags": split(os.environ.get("REMOTE_TAGS")),
+}, indent=2))
+PY
+}
+
+cmd_pull() {
+  local ref="$1"
+  require_ref "$ref"
+  ensure_engine
+  if ! ref_is_explicit "$ref"; then
+    local repo tag
+    repo="$(ref_repository "$ref")"
+    tag="$(pick_tag "$repo")"
+    ref="${repo}:${tag}"
+  fi
+  if image_is_local "$ref"; then
+    echo "$PROG: already local: $ref" >&2
+    echo "$ref"
+    return 0
+  fi
+  pull_image "$ref"
+  echo "$ref"
+}
+
+cmd_resolve() {
+  local ref="$1"
+  require_ref "$ref"
+  resolve_to_local_image "$ref"
+}
+
 cmd_meta() {
   local ref="$1"
   require_ref "$ref"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   "$ENGINE" image inspect "$ref" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -133,7 +571,6 @@ recover_dockerfile() {
     rm -f "$tmp"
     die "failed to read history for $ref"
   fi
-  # Oldest first for Dockerfile order
   if command -v tac >/dev/null 2>&1; then
     tac "$tmp" >"${tmp}.rev"
   else
@@ -144,7 +581,6 @@ recover_dockerfile() {
     line="${line#/bin/sh -c #(nop) }"
     line="${line#/bin/sh -c #(nop)}"
     line="${line#/bin/sh -c }"
-    # Drop BuildKit |N prefix
     if [[ "$line" =~ ^\|[0-9]+[[:space:]]+(.*)$ ]]; then
       line="${BASH_REMATCH[1]}"
     fi
@@ -163,7 +599,7 @@ recover_dockerfile() {
 cmd_history() {
   local ref="$1"
   require_ref "$ref"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   echo "=== history ($ENGINE) ==="
   history_raw "$ref"
   echo ""
@@ -176,40 +612,74 @@ cmd_fs() {
   local path="${2:-/}"
   local depth="${3:-$FS_MAXDEPTH}"
   require_ref "$ref"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
   [[ "$depth" =~ ^[0-9]+$ ]] || die "fs depth must be an integer"
-  # Portable listing: mark dirs with trailing /
-  # Script body is single-quoted on purpose; path/depth arrive as $1/$2 below.
-  # shellcheck disable=SC2016
-  "$ENGINE" run --rm --entrypoint '' "$ref" sh -c '
-path="$1"
-depth="$2"
-cd "$path" 2>/dev/null || { echo "devenv-image-inspect: path not found: $path" >&2; exit 1; }
-# Print self
-case "$path" in
-  /) echo "d	/" ;;
-  */) echo "d	$path" ;;
-  *) echo "d	$path/" ;;
-esac
-find . -maxdepth "$depth" ! -name . 2>/dev/null | sort | while IFS= read -r p; do
-  p="${p#./}"
-  [ -z "$p" ] && continue
-  full="$path"
-  case "$full" in
-    /) full="/$p" ;;
-    */) full="${full}${p}" ;;
-    *) full="${full}/${p}" ;;
-  esac
-  if [ -d "$p" ]; then
-    echo "d	${full%/}/"
-  elif [ -L "$p" ]; then
-    echo "l	$full"
+  local rootfs host
+  rootfs="$(ensure_merged_rootfs "$ref")"
+  if [[ "$path" == "/" ]]; then
+    host="$rootfs"
   else
-    echo "f	$full"
+    host="${rootfs}${path}"
   fi
-done
-' _ "$path" "$depth" || die "failed to list $path in $ref"
+  [[ -e "$host" || -L "$host" ]] || die "path not found: $path"
+  ROOTFS="$rootfs" HOST="$host" PATH_IN="$path" DEPTH="$depth" python3 <<'PY'
+import os
+from pathlib import Path
+
+host = Path(os.environ["HOST"])
+path = os.environ["PATH_IN"]
+depth = int(os.environ["DEPTH"])
+
+def emit(typ: str, display: str) -> None:
+    print(f"{typ}\t{display}")
+
+if path == "/":
+    emit("d", "/")
+elif host.is_dir() and not host.is_symlink():
+    emit("d", path.rstrip("/") + "/")
+elif host.is_symlink():
+    emit("l", path)
+    raise SystemExit(0)
+else:
+    emit("f", path)
+    raise SystemExit(0)
+
+if not host.is_dir() or host.is_symlink():
+    raise SystemExit(0)
+
+prefix = "" if path == "/" else path.rstrip("/")
+
+def full_name(name: str) -> str:
+    if prefix:
+        return f"{prefix}/{name}"
+    return f"/{name}"
+
+# Immediate children always; deeper levels when depth > 1
+for dirpath, dirnames, filenames in os.walk(host, followlinks=False):
+    rel = os.path.relpath(dirpath, host)
+    cur_depth = 0 if rel == "." else rel.count(os.sep) + 1
+    if cur_depth >= depth:
+        dirnames[:] = []
+        continue
+    # At this directory level, emit children (depth+1 relative to path)
+    child_prefix = prefix if rel == "." else f"{prefix}/{rel.replace(os.sep, '/')}".replace("//", "/")
+    if child_prefix == "/":
+        child_prefix = ""
+    for d in sorted(dirnames):
+        fp = Path(dirpath) / d
+        name = f"{child_prefix}/{d}" if child_prefix else f"/{d}"
+        if fp.is_symlink():
+            emit("l", name)
+        else:
+            emit("d", name.rstrip("/") + "/")
+    for f in sorted(filenames):
+        fp = Path(dirpath) / f
+        name = f"{child_prefix}/{f}" if child_prefix else f"/{f}"
+        emit("l" if fp.is_symlink() else "f", name)
+    if depth == 1:
+        dirnames[:] = []
+PY
 }
 
 cmd_find() {
@@ -218,33 +688,51 @@ cmd_find() {
   local path="${3:-/}"
   require_ref "$ref"
   [[ -n "$pattern" ]] || die "search pattern required"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
-  # shellcheck disable=SC2016
-  "$ENGINE" run --rm --entrypoint '' "$ref" sh -c '
-path="$1"
-pat="$2"
-limit="$3"
-case "$path" in
-  /) ;;
-  */) ;;
-  *) path="${path}/" ;;
-esac
-# BusyBox/GNU find: iname substring; classify each hit
-find "$path" -iname "*${pat}*" 2>/dev/null | head -n "$limit" | while IFS= read -r full; do
-  [ -z "$full" ] && continue
-  if [ -d "$full" ]; then
-    case "$full" in
-      */) echo "d	$full" ;;
-      *) echo "d	${full}/" ;;
-    esac
-  elif [ -L "$full" ]; then
-    echo "l	$full"
-  else
-    echo "f	$full"
-  fi
-done
-' _ "$path" "$pattern" "$FIND_LIMIT" || die "failed to search $path in $ref"
+  local rootfs
+  rootfs="$(ensure_merged_rootfs "$ref")"
+  ROOTFS="$rootfs" PATH_IN="$path" PAT="$pattern" LIMIT="$FIND_LIMIT" python3 <<'PY'
+import os
+from pathlib import Path
+
+rootfs = Path(os.environ["ROOTFS"])
+path = os.environ["PATH_IN"]
+pat = os.environ["PAT"].lower()
+limit = int(os.environ["LIMIT"])
+start = rootfs if path == "/" else (rootfs / path.lstrip("/"))
+if not start.exists() and not start.is_symlink():
+    raise SystemExit(0)
+count = 0
+for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+    base = os.path.basename(dirpath)
+    # Image rootfs may contain empty proc/sys/dev placeholders — skip descending.
+    try:
+        if base in ("proc", "sys", "dev") and Path(dirpath).parent.resolve() == rootfs.resolve():
+            dirnames[:] = []
+    except OSError:
+        pass
+    for name in list(dirnames) + list(filenames):
+        fp = Path(dirpath) / name
+        try:
+            rel = os.path.relpath(str(fp), str(rootfs)).replace(os.sep, "/")
+        except ValueError:
+            continue
+        if rel == "." or rel.startswith(".." + os.sep) or rel.startswith("../"):
+            continue
+        if pat not in rel.lower() and pat not in name.lower():
+            continue
+        full = "/" + rel
+        if fp.is_symlink():
+            print(f"l\t{full}")
+        elif fp.is_dir():
+            print(f"d\t{full.rstrip('/')}/")
+        else:
+            print(f"f\t{full}")
+        count += 1
+        if count >= limit:
+            raise SystemExit(0)
+PY
 }
 
 cmd_cat() {
@@ -252,124 +740,66 @@ cmd_cat() {
   local path="${2:-}"
   require_ref "$ref"
   [[ -n "$path" ]] || die "path required for cat"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
-  "$ENGINE" run --rm --entrypoint '' "$ref" cat "$path" ||
-    die "failed to read $path from $ref"
-}
-
-cmd_export() {
-  local ref="$1"
-  local outdir="${2:-}"
-  require_ref "$ref"
-  require_image "$ref"
-  if [[ -z "$outdir" ]]; then
-    outdir="./image-export-$(safe_name "$ref")"
-  fi
-  mkdir -p "$outdir/rootfs"
-  echo "$PROG: exporting $ref → $outdir" >&2
-
-  cmd_meta "$ref" >"$outdir/meta.json"
-  {
-    history_raw "$ref"
-  } >"$outdir/history.txt"
-  recover_dockerfile "$ref" >"$outdir/Dockerfile.recovered"
-
-  local cid
-  cid="$("$ENGINE" create "$ref")"
-  cleanup() { "$ENGINE" rm -f "$cid" >/dev/null 2>&1 || true; }
-  trap cleanup EXIT
-  # Own as invoking user; do not preserve image execute bits on regular files
-  "$ENGINE" export "$cid" | tar --no-same-owner --no-same-permissions -C "$outdir/rootfs" -xf -
-  cleanup
-  trap - EXIT
-  # Dirs: traversable/deletable. Files: rw only (never executable — host safety).
-  find "$outdir/rootfs" -type d -exec chmod u+rwx {} + 2>/dev/null || true
-  find "$outdir/rootfs" -type f -exec chmod u+rw,a-x {} + 2>/dev/null || true
-
-  echo "$PROG: wrote $outdir/{meta.json,history.txt,Dockerfile.recovered,rootfs/}" >&2
-  echo "$outdir"
-}
-
-image_id() {
-  local ref="$1"
-  local id
-  id="$("$ENGINE" image inspect -f '{{.Id}}' "$ref")"
-  id="${id#sha256:}"
-  echo "$id"
-}
-
-layer_cache_dir() {
-  local ref="$1"
-  echo "$LAYER_CACHE_ROOT/$(image_id "$ref")"
-}
-
-# Extract docker-archive once per image id; prints cache dir on stdout.
-ensure_layer_cache() {
-  local ref="$1"
-  local dir
-  dir="$(layer_cache_dir "$ref")"
-  if [[ -f "$dir/.ready" && -f "$dir/manifest.json" ]]; then
-    echo "$dir"
-    return
-  fi
-  mkdir -p "$dir"
-  echo "$PROG: caching layers for $ref → $dir (first time may take a while)" >&2
-  local archive="$dir/image.tar"
-  if [[ "$ENGINE" == "podman" ]]; then
-    "$ENGINE" save --quiet --format docker-archive -o "$archive" "$ref" ||
-      die "failed to save $ref"
-  else
-    "$ENGINE" save -o "$archive" "$ref" || die "failed to save $ref"
-  fi
-  tar -xf "$archive" -C "$dir" || die "failed to unpack saved archive"
-  rm -f "$archive"
-  [[ -f "$dir/manifest.json" ]] || die "saved archive missing manifest.json"
-  : >"$dir/.ready"
-  echo "$dir"
-}
-
-layer_tar_for_index() {
-  local dir="$1"
-  local idx="$2"
-  python3 - "$dir" "$idx" <<'PY'
-import json, os, sys
-cache, idx_s = sys.argv[1], sys.argv[2]
-try:
-    idx = int(idx_s)
-except ValueError:
-    sys.stderr.write("layer index must be an integer\n")
-    sys.exit(2)
-manifest = json.load(open(os.path.join(cache, "manifest.json")))
-entry = manifest[0] if isinstance(manifest, list) else manifest
-layers = entry.get("Layers") or []
-if idx < 0 or idx >= len(layers):
-    sys.stderr.write(f"layer index out of range: {idx} (0..{len(layers)-1})\n")
-    sys.exit(2)
-rel = layers[idx]
-path = os.path.join(cache, rel)
-if not os.path.isfile(path):
-    sys.stderr.write(f"layer tar missing: {rel}\n")
-    sys.exit(2)
-print(path)
+  local rootfs host
+  rootfs="$(ensure_merged_rootfs "$ref")"
+  host="${rootfs}${path}"
+  [[ -e "$host" || -L "$host" ]] || die "failed to read $path from $ref"
+  [[ -d "$host" && ! -L "$host" ]] && die "path is a directory: $path"
+  # follow symlink within rootfs when possible
+  if [[ -L "$host" ]]; then
+    python3 - "$rootfs" "$path" <<'PY'
+import os, sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+rel = sys.argv[2].lstrip("/")
+cur = root / rel
+# resolve symlinks but stay under root
+seen = set()
+while cur.is_symlink():
+    key = str(cur)
+    if key in seen:
+        sys.stderr.write("symlink loop\n")
+        sys.exit(1)
+    seen.add(key)
+    target = os.readlink(cur)
+    if target.startswith("/"):
+        cur = root / target.lstrip("/")
+    else:
+        cur = (cur.parent / target)
+    try:
+        cur.resolve().relative_to(root)
+    except ValueError:
+        sys.stderr.write("symlink escapes rootfs\n")
+        sys.exit(1)
+sys.stdout.buffer.write(cur.read_bytes())
 PY
+  else
+    cat "$host"
+  fi
 }
 
 cmd_layers() {
   local ref="$1"
   require_ref "$ref"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   local dir
-  dir="$(ensure_layer_cache "$ref")"
+  dir="$(ensure_oci_cache "$ref")"
   local hist_json
   hist_json="$("$ENGINE" history --format json --no-trunc "$ref" 2>/dev/null || true)"
   LAYER_CACHE="$dir" HIST_JSON="$hist_json" python3 <<'PY'
-import json, os, sys
+import json, os
 
 cache = os.environ["LAYER_CACHE"]
-manifest = json.load(open(os.path.join(cache, "manifest.json")))
-entry = manifest[0] if isinstance(manifest, list) else manifest
-layers = entry.get("Layers") or []
+oci = os.path.join(cache, "oci")
+index = json.load(open(os.path.join(oci, "index.json")))
+digest = index["manifests"][0]["digest"]
+man = json.load(open(os.path.join(oci, "blobs", "sha256", digest[len("sha256:"):])))
+if "layers" not in man and "manifests" in man:
+    inner = man["manifests"][0]
+    man = json.load(open(os.path.join(oci, "blobs", "sha256", inner["digest"][len("sha256:"):])))
+layers = man.get("layers") or []
 
 hist_raw = os.environ.get("HIST_JSON") or "[]"
 try:
@@ -378,7 +808,6 @@ except json.JSONDecodeError:
     hist = []
 if isinstance(hist, dict):
     hist = [hist]
-# history is newest-first; pair non-zero-size steps oldest-first onto fs layers
 steps = list(reversed(hist))
 created = []
 for h in steps:
@@ -392,15 +821,13 @@ for h in steps:
     created.append(h.get("CreatedBy") or h.get("created_by") or "")
 
 print("# INDEX\tDIGEST\tSIZE\tCREATED_BY")
-for i, rel in enumerate(layers):
-    path = os.path.join(cache, rel)
-    digest = rel[:-4] if rel.endswith(".tar") else rel
-    if not digest.startswith("sha256:"):
-        digest = "sha256:" + digest
+for i, layer in enumerate(layers):
+    digest = layer.get("digest") or ""
+    blob = os.path.join(oci, "blobs", "sha256", digest[len("sha256:"):])
     try:
-        size = os.path.getsize(path)
+        size = os.path.getsize(blob)
     except OSError:
-        size = 0
+        size = int(layer.get("size") or 0)
     by = created[i] if i < len(created) else ""
     by = " ".join(by.split())
     print(f"{i}\t{digest}\t{size}\t{by}")
@@ -414,35 +841,29 @@ cmd_layer_fs() {
   local depth="${4:-1}"
   require_ref "$ref"
   [[ -n "$idx" ]] || die "layer index required (0-based)"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
   [[ "$depth" =~ ^[0-9]+$ ]] || die "depth must be an integer"
   local dir tar
-  dir="$(ensure_layer_cache "$ref")"
-  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  dir="$(ensure_oci_cache "$ref")"
+  tar="$(oci_layer_blob "$dir" "$idx" 2>/dev/null)" || exit $?
   LAYER_TAR="$tar" LAYER_PATH="$path" LAYER_DEPTH="$depth" python3 <<'PY'
-import os, sys, tarfile
+import os, tarfile
 
 tar_path = os.environ["LAYER_TAR"]
 path = os.environ["LAYER_PATH"]
 depth = int(os.environ["LAYER_DEPTH"])
-prefix = path.strip("/")  # "" for root
-
-def norm(name: str) -> str:
-    name = name.lstrip("./")
-    return name
-
-kids = {}  # name -> ("d"|"f"|"l")
+prefix = path.strip("/")
+kids = {}
 with tarfile.open(tar_path, "r:*") as tf:
-    # self
     if path == "/" or path.endswith("/"):
-        print(f"d\t{path if path.endswith('/') or path=='/' else path+'/'}")
+        print(f"d\t{path if path.endswith('/') or path == '/' else path + '/'}")
     else:
         print(f"d\t{path}/")
     for m in tf.getmembers():
-        name = norm(m.name)
-        if not name or name.endswith("/"):
-            name = name.rstrip("/")
+        name = m.name.lstrip("./").rstrip("/")
+        if not name:
+            continue
         if prefix:
             if name == prefix:
                 continue
@@ -454,37 +875,24 @@ with tarfile.open(tar_path, "r:*") as tf:
         if not rest:
             continue
         parts = rest.split("/")
-        if len(parts) > depth:
-            # still record intermediate dirs within depth
-            parts = parts[:depth]
-            is_dir = True
-        else:
-            is_dir = len(parts) > 1 or m.isdir() or m.name.endswith("/")
-            if len(parts) > 1:
-                is_dir = True
-                parts = parts[:1]
-                # for depth==1 collapse to first component
+        first = parts[0]
+        full = f"/{prefix}/{first}".replace("//", "/") if prefix else f"/{first}"
         if depth == 1:
-            first = parts[0]
-            full = f"/{prefix}/{first}".replace("//", "/") if prefix else f"/{first}"
-            if len(rest.split("/")) > 1 or m.isdir() or m.name.endswith("/"):
+            if len(parts) > 1 or m.isdir() or m.name.endswith("/"):
                 kids[full] = "d"
             else:
                 typ = "l" if m.issym() or m.islnk() else "f"
-                # don't downgrade dir
                 if kids.get(full) != "d":
                     kids[full] = typ
         else:
-            # general depth: expose path at this depth
-            rel = "/".join(parts)
-            full = f"/{prefix}/{rel}".replace("//", "/") if prefix else f"/{rel}"
-            if is_dir or len(rest.split("/")) > len(parts):
-                kids[full] = "d"
+            use = "/".join(parts[:depth])
+            full2 = f"/{prefix}/{use}".replace("//", "/") if prefix else f"/{use}"
+            if len(parts) > depth or m.isdir() or m.name.endswith("/"):
+                kids[full2] = "d"
             else:
                 typ = "l" if m.issym() or m.islnk() else "f"
-                if kids.get(full) != "d":
-                    kids[full] = typ
-
+                if kids.get(full2) != "d":
+                    kids[full2] = typ
 for full in sorted(kids):
     typ = kids[full]
     if typ == "d":
@@ -502,13 +910,13 @@ cmd_layer_find() {
   require_ref "$ref"
   [[ -n "$idx" ]] || die "layer index required (0-based)"
   [[ -n "$pattern" ]] || die "search pattern required"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
   local dir tar
-  dir="$(ensure_layer_cache "$ref")"
-  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  dir="$(ensure_oci_cache "$ref")"
+  tar="$(oci_layer_blob "$dir" "$idx" 2>/dev/null)" || exit $?
   LAYER_TAR="$tar" LAYER_PATH="$path" LAYER_PAT="$pattern" LAYER_LIMIT="$FIND_LIMIT" python3 <<'PY'
-import fnmatch, os, sys, tarfile
+import os, tarfile
 
 tar_path = os.environ["LAYER_TAR"]
 path = os.environ["LAYER_PATH"]
@@ -524,7 +932,7 @@ with tarfile.open(tar_path, "r:*") as tf:
         if prefix and not (name == prefix or name.startswith(prefix + "/")):
             continue
         base = name.split("/")[-1]
-        if pat not in name.lower() and pat not in base.lower() and not fnmatch.fnmatch(base.lower(), f"*{pat}*"):
+        if pat not in name.lower() and pat not in base.lower():
             continue
         full = "/" + name
         if m.isdir() or m.name.endswith("/"):
@@ -546,11 +954,11 @@ cmd_layer_cat() {
   require_ref "$ref"
   [[ -n "$idx" ]] || die "layer index required (0-based)"
   [[ -n "$path" ]] || die "path required for layer-cat"
-  require_image "$ref"
+  ref="$(resolve_to_local_image "$ref")"
   [[ "$path" == /* ]] || path="/$path"
   local dir tar
-  dir="$(ensure_layer_cache "$ref")"
-  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  dir="$(ensure_oci_cache "$ref")"
+  tar="$(oci_layer_blob "$dir" "$idx" 2>/dev/null)" || exit $?
   LAYER_TAR="$tar" LAYER_PATH="$path" python3 <<'PY'
 import os, sys, tarfile
 
@@ -565,7 +973,6 @@ with tarfile.open(tar_path, "r:*") as tf:
         except KeyError:
             continue
     if member is None:
-        # case: member stored without exact match
         for m in tf.getmembers():
             if m.name.lstrip("./").rstrip("/") == path.rstrip("/"):
                 member = m
@@ -584,9 +991,94 @@ with tarfile.open(tar_path, "r:*") as tf:
 PY
 }
 
+cmd_merge() {
+  local ref="$1"
+  local outdir="${2:-}"
+  require_ref "$ref"
+  ref="$(resolve_to_local_image "$ref")"
+  local rootfs
+  rootfs="$(ensure_merged_rootfs "$ref")"
+  if [[ -z "$outdir" ]]; then
+    echo "$rootfs"
+    return
+  fi
+  mkdir -p "$outdir"
+  # copy merged tree to requested outdir
+  rm -rf "${outdir%/}/rootfs"
+  mkdir -p "$outdir"
+  cp -a "$rootfs" "${outdir%/}/rootfs"
+  echo "${outdir%/}/rootfs"
+}
+
+cmd_export() {
+  local ref="$1"
+  local outdir="${2:-}"
+  require_ref "$ref"
+  ref="$(resolve_to_local_image "$ref")"
+  if [[ -z "$outdir" ]]; then
+    outdir="./image-export-$(safe_name "$ref")"
+  fi
+  mkdir -p "$outdir"
+  echo "$PROG: exporting $ref → $outdir" >&2
+
+  cmd_meta "$ref" >"$outdir/meta.json"
+  {
+    history_raw "$ref"
+  } >"$outdir/history.txt"
+  recover_dockerfile "$ref" >"$outdir/Dockerfile.recovered"
+
+  local rootfs
+  rootfs="$(ensure_merged_rootfs "$ref")"
+  rm -rf "$outdir/rootfs"
+  cp -a "$rootfs" "$outdir/rootfs"
+  find "$outdir/rootfs" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+  find "$outdir/rootfs" -type f -exec chmod u+rw,a-x {} + 2>/dev/null || true
+
+  echo "$PROG: wrote $outdir/{meta.json,history.txt,Dockerfile.recovered,rootfs/}" >&2
+  echo "$outdir"
+}
+
 main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --pull|-y|--yes)
+        AUTO_PULL=1
+        shift
+        ;;
+      --no-remote-tags)
+        NO_REMOTE_TAGS=1
+        shift
+        ;;
+      -h|--help|help)
+        usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        die "unknown option: $1 (try --help)"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
   local cmd="${1:-}"
   shift || true
+  case "$cmd" in
+    ""|-h|--help|help)
+      usage
+      [[ -n "$cmd" ]] || exit 1
+      return 0
+      ;;
+  esac
+
+  # Set ENGINE in this shell before any $(resolve_…) subshell work.
+  ensure_engine
+
   case "$cmd" in
     meta)
       cmd_meta "${1:-}"
@@ -627,17 +1119,27 @@ main() {
       shift || true
       cmd_layer_cat "$lr" "$@"
       ;;
+    merge)
+      local mr="${1:-}"
+      shift || true
+      cmd_merge "$mr" "$@"
+      ;;
     export)
       local exp_ref="${1:-}"
       shift || true
       cmd_export "$exp_ref" "$@"
       ;;
-    -h|--help|help)
-      usage
+    tags)
+      cmd_tags "$@"
       ;;
-    "")
-      usage
-      exit 1
+    status)
+      cmd_status "${1:-}"
+      ;;
+    pull)
+      cmd_pull "${1:-}"
+      ;;
+    resolve)
+      cmd_resolve "${1:-}"
       ;;
     *)
       die "unknown command: $cmd (try --help)"

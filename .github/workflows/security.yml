@@ -35,11 +35,13 @@ jobs:
       - name: bash -n + luac + CLI + nvim/vim load
         run: |
           set -euo pipefail
-          chmod +x bin/devenv-image-inspect install.sh scripts/rpm-version.sh
+          chmod +x bin/devenv-image-inspect bin/devenv-image-merge-layers install.sh scripts/rpm-version.sh
           find . -name '*.sh' -print0 | xargs -0 -r bash -n
           bash -n bin/devenv-image-inspect
+          python3 -m py_compile bin/devenv-image-merge-layers
           luac -p lua/image-inspect.lua
           ./bin/devenv-image-inspect --help >/dev/null
+          ./bin/devenv-image-merge-layers --help >/dev/null
           ./scripts/rpm-version.sh --shell >/dev/null
           # Neovim: lua/ on rtp via repo root
           nvim --headless -u NONE -i NONE \
@@ -65,7 +67,7 @@ jobs:
           set -euo pipefail
           # Fail if unexpected paths are mode +x in the index
           bad=$(git ls-files -s | awk '$1 ~ /^100755$/ {print $4}' \
-            | grep -Ev '^(bin/devenv-image-inspect|install\.sh|scripts/rpm-version\.sh)$' || true)
+            | grep -Ev '^(bin/devenv-image-inspect|bin/devenv-image-merge-layers|install\.sh|scripts/rpm-version\.sh)$' || true)
           if [ -n "$bad" ]; then
             echo "Unexpected executable tracked files:" >&2
             echo "$bad" >&2
@@ -74,5 +76,8 @@ jobs:
           # Spec/install must use 0644 for editor sources
           grep -E 'install -m 0644.*(plugin|autoload|lua|README|QUICKREF|rpm/)' devenv-image-inspect.spec
           grep -E 'install -m 0755.*bin/devenv-image-inspect' devenv-image-inspect.spec
+          grep -E 'install -m 0755.*bin/devenv-image-merge-layers' devenv-image-inspect.spec
+          grep -E 'Requires:.*skopeo' devenv-image-inspect.spec
           grep -E 'install -m 0644' install.sh
           grep -E 'install -m 0755.*devenv-image-inspect' install.sh
+          grep -E 'install -m 0755.*devenv-image-merge-layers' install.sh

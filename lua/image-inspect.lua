@@ -64,6 +64,109 @@ local function run(args)
   return out
 end
 
+local function decode_json(lines)
+  if not lines then
+    return nil
+  end
+  local ok, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+  if not ok then
+    vim.notify("image-inspect: failed to parse CLI JSON", vim.log.levels.ERROR)
+    return nil
+  end
+  return data
+end
+
+local function pick_tag(repo, local_tags, remote_tags)
+  local labels = {}
+  local values = {}
+  local seen = {}
+  for _, t in ipairs(local_tags or {}) do
+    table.insert(labels, t .. " (local)")
+    table.insert(values, t)
+    seen[t] = true
+  end
+  for _, t in ipairs(remote_tags or {}) do
+    if not seen[t] then
+      table.insert(labels, t)
+      table.insert(values, t)
+      seen[t] = true
+    end
+  end
+  if #values == 0 then
+    vim.notify("image-inspect: no tags for " .. repo, vim.log.levels.ERROR)
+    return nil
+  end
+  if #values == 1 then
+    return values[1]
+  end
+  if #values <= 30 then
+    local choices = { "Select tag for " .. repo .. ":" }
+    for i, label in ipairs(labels) do
+      table.insert(choices, string.format("%d. %s", i, label))
+    end
+    local n = vim.fn.inputlist(choices)
+    if n < 1 or n > #values then
+      return nil
+    end
+    return values[n]
+  end
+  local default = (local_tags and local_tags[1]) or "latest"
+  local chosen = vim.fn.input("Tag for " .. repo .. ": ", default)
+  if chosen == nil or chosen == "" then
+    return nil
+  end
+  return chosen
+end
+
+-- Resolve ref, optionally pick a tag, confirm remote pull. Returns local ref or nil.
+local function ensure_ref(ref)
+  ref = resolve_ref(ref)
+  if not ref or ref == "" then
+    return nil
+  end
+
+  local st = decode_json(run({ "--no-remote-tags", "status", ref }))
+  if not st then
+    return nil
+  end
+
+  if not st.Explicit then
+    vim.notify("image-inspect: checking tags for " .. st.Repository .. "…", vim.log.levels.INFO)
+    local taginfo = decode_json(run({ "tags", "--json", st.Repository }))
+    if not taginfo then
+      return nil
+    end
+    local tag = pick_tag(st.Repository, taginfo.LocalTags, taginfo.RemoteTags)
+    if not tag then
+      return nil
+    end
+    ref = st.Repository .. ":" .. tag
+    st = decode_json(run({ "--no-remote-tags", "status", ref }))
+    if not st then
+      return nil
+    end
+  end
+
+  if st.Local then
+    return st.Ref
+  end
+
+  local ans = vim.fn.confirm(
+    "Image not found locally:\n" .. ref .. "\n\nPull from registry?",
+    "&Yes\n&No",
+    2
+  )
+  if ans ~= 1 then
+    return nil
+  end
+  vim.notify("image-inspect: pulling " .. ref .. "…", vim.log.levels.INFO)
+  local out = run({ "pull", ref })
+  if not out then
+    return nil
+  end
+  return out[#out] ~= nil and out[#out] ~= "" and out[#out] or ref
+end
+
 local function open_buf(name, lines, filetype)
   vim.cmd("silent! botright new " .. vim.fn.fnameescape(name))
   local buf = vim.api.nvim_get_current_buf()
@@ -522,11 +625,11 @@ local function render_layer_search(ref, layer, query, from_path)
 end
 
 function M.meta(ref)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
-  local lines = run({ "meta", ref })
+  local lines = run({ "--no-remote-tags", "meta", ref })
   if not lines then
     return
   end
@@ -534,11 +637,11 @@ function M.meta(ref)
 end
 
 function M.history(ref)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
-  local lines = run({ "history", ref })
+  local lines = run({ "--no-remote-tags", "history", ref })
   if not lines then
     return
   end
@@ -546,11 +649,11 @@ function M.history(ref)
 end
 
 function M.inspect(ref)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
-  local meta = run({ "meta", ref })
+  local meta = run({ "--no-remote-tags", "meta", ref })
   if not meta then
     return
   end
@@ -583,7 +686,7 @@ function M.inspect(ref)
 end
 
 function M.fs(ref, path)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
@@ -591,7 +694,7 @@ function M.fs(ref, path)
 end
 
 function M.layers(ref)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
@@ -599,7 +702,7 @@ function M.layers(ref)
 end
 
 function M.layer_fs(ref, layer, path)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
@@ -820,7 +923,7 @@ function M.fs_refresh()
 end
 
 function M.find(ref, pattern, path)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
@@ -834,11 +937,11 @@ function M.find(ref, pattern, path)
 end
 
 function M.export(ref, outdir)
-  ref = resolve_ref(ref)
+  ref = ensure_ref(ref)
   if not ref or ref == "" then
     return
   end
-  local args = { "export", ref }
+  local args = { "--no-remote-tags", "export", ref }
   if outdir and outdir ~= "" then
     table.insert(args, outdir)
   end

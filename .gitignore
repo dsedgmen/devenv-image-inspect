@@ -13,5 +13,9 @@
 *.swo
 *~
 .DS_Store
+nvim.log
+*.log
 dist/
 *.rpm
+__pycache__/
+*.py[cod]
