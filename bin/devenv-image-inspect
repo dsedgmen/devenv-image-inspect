@@ -220,31 +220,53 @@ cmd_find() {
   [[ -n "$pattern" ]] || die "search pattern required"
   require_image "$ref"
   [[ "$path" == /* ]] || path="/$path"
-  # shellcheck disable=SC2016
-  "$ENGINE" run --rm --entrypoint '' "$ref" sh -c '
-path="$1"
-pat="$2"
-limit="$3"
-case "$path" in
-  /) ;;
-  */) ;;
-  *) path="${path}/" ;;
-esac
-# BusyBox/GNU find: iname substring; classify each hit
-find "$path" -iname "*${pat}*" 2>/dev/null | head -n "$limit" | while IFS= read -r full; do
-  [ -z "$full" ] && continue
-  if [ -d "$full" ]; then
-    case "$full" in
-      */) echo "d	$full" ;;
-      *) echo "d	${full}/" ;;
-    esac
-  elif [ -L "$full" ]; then
-    echo "l	$full"
-  else
-    echo "f	$full"
-  fi
-done
-' _ "$path" "$pattern" "$FIND_LIMIT" || die "failed to search $path in $ref"
+
+  # Search the image rootfs via export|tar — not `podman run`+find.
+  # Running find inside a container hits /proc|/sys permission errors and
+  # requires find/sh in the image; export is image contents only.
+  local cid
+  cid="$("$ENGINE" create "$ref")" || die "failed to create container from $ref"
+  cleanup_find() { "$ENGINE" rm -f "$cid" >/dev/null 2>&1 || true; }
+  trap cleanup_find EXIT
+  # stdin = export stream; script via -c so it does not steal the pipe.
+  # Early match-limit close can SIGPIPE export (141); only python status matters.
+  set +e
+  "$ENGINE" export "$cid" | FIND_PAT="$pattern" FIND_PATH="$path" FIND_LIMIT="$FIND_LIMIT" python3 -c '
+import os, sys, tarfile
+pat = (os.environ.get("FIND_PAT") or "").lower()
+root = (os.environ.get("FIND_PATH") or "/").strip("/")
+limit = int(os.environ.get("FIND_LIMIT") or "2000")
+count = 0
+try:
+    tf = tarfile.open(fileobj=sys.stdin.buffer, mode="r|*")
+except tarfile.ReadError as e:
+    sys.stderr.write("failed to read image export: %s\n" % e)
+    sys.exit(1)
+for m in tf:
+    name = m.name.lstrip("./")
+    if not name:
+        continue
+    if root and not (name == root or name.startswith(root + "/")):
+        continue
+    base = name.rsplit("/", 1)[-1]
+    if pat not in name.lower() and pat not in base.lower():
+        continue
+    full = "/" + name.rstrip("/")
+    if m.isdir() or m.name.endswith("/"):
+        print("d\t%s/" % full)
+    elif m.issym() or m.islnk():
+        print("l\t%s" % full)
+    else:
+        print("f\t%s" % full)
+    count += 1
+    if count >= limit:
+        break
+'
+  local py_status=${PIPESTATUS[1]}
+  set -e
+  cleanup_find
+  trap - EXIT
+  [[ "$py_status" -eq 0 ]] || die "failed to search $path in $ref"
 }
 
 cmd_cat() {
