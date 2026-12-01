@@ -1,0 +1,44 @@
+# Forward GitHub push events to COPR only for main (beta) and version tags.
+# Classic GitHub→COPR webhooks cannot filter by branch; feature-branch pushes
+# would rebuild endlessly. This workflow is the filter.
+name: COPR webhook
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    name: Trigger COPR rebuild
+    runs-on: ubuntu-24.04
+    steps:
+      - name: POST GitHub push payload to COPR
+        env:
+          COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
+          EVENT_PATH: ${{ github.event_path }}
+          DELIVERY: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${COPR_WEBHOOK_URL:-}" ]]; then
+            echo "COPR_WEBHOOK_URL repository secret is not set" >&2
+            echo "Package webhook URL: COPR → dsedgmen/devenv → Integrations (…/devenv-image-inspect/)" >&2
+            exit 1
+          fi
+          echo "Forwarding push for ${GITHUB_REF} to COPR…"
+          curl -fsS -X POST \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: push" \
+            -H "X-GitHub-Delivery: ${DELIVERY}" \
+            --data-binary @"${EVENT_PATH}" \
+            "${COPR_WEBHOOK_URL}"
+          echo
+          echo "COPR accepted webhook."
