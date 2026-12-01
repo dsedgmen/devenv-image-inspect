@@ -693,8 +693,12 @@ def emit(typ: str, display: str) -> None:
 
 if path == "/":
     emit("d", "/")
-elif host.is_dir() and not host.is_symlink():
-    emit("d", path.rstrip("/") + "/")
+elif host.is_dir():
+    # Includes symlink→directory (e.g. /bin → usr/bin): browse as a dir.
+    if host.is_symlink():
+        emit("l", path.rstrip("/") + "/")
+    else:
+        emit("d", path.rstrip("/") + "/")
 elif host.is_symlink():
     emit("l", path)
     raise SystemExit(0)
@@ -702,7 +706,7 @@ else:
     emit("f", path)
     raise SystemExit(0)
 
-if not host.is_dir() or host.is_symlink():
+if not host.is_dir():
     raise SystemExit(0)
 
 prefix = "" if path == "/" else path.rstrip("/")
@@ -712,7 +716,8 @@ def full_name(name: str) -> str:
         return f"{prefix}/{name}"
     return f"/{name}"
 
-# Immediate children always; deeper levels when depth > 1
+# Immediate children always; deeper levels when depth > 1.
+# Do not follow symlinks while walking; classify symlink→dir with a trailing '/'.
 for dirpath, dirnames, filenames in os.walk(host, followlinks=False):
     rel = os.path.relpath(dirpath, host)
     cur_depth = 0 if rel == "." else rel.count(os.sep) + 1
@@ -727,13 +732,23 @@ for dirpath, dirnames, filenames in os.walk(host, followlinks=False):
         fp = Path(dirpath) / d
         name = f"{child_prefix}/{d}" if child_prefix else f"/{d}"
         if fp.is_symlink():
-            emit("l", name)
+            # pathlib is_dir() follows the link
+            if fp.is_dir():
+                emit("l", name.rstrip("/") + "/")
+            else:
+                emit("l", name)
         else:
             emit("d", name.rstrip("/") + "/")
     for f in sorted(filenames):
         fp = Path(dirpath) / f
         name = f"{child_prefix}/{f}" if child_prefix else f"/{f}"
-        emit("l" if fp.is_symlink() else "f", name)
+        if fp.is_symlink():
+            if fp.is_dir():
+                emit("l", name.rstrip("/") + "/")
+            else:
+                emit("l", name)
+        else:
+            emit("f", name)
     if depth == 1:
         dirnames[:] = []
 PY
@@ -803,7 +818,10 @@ cmd_cat() {
   rootfs="$(ensure_merged_rootfs "$ref")"
   host="${rootfs}${path}"
   [[ -e "$host" || -L "$host" ]] || die "failed to read $path from $ref"
-  [[ -d "$host" && ! -L "$host" ]] && die "path is a directory: $path"
+  # Directory (including symlink→dir) cannot be cat'd — browse with fs instead.
+  if [[ -d "$host" ]]; then
+    die "path is a directory: $path"
+  fi
   # follow symlink within rootfs when possible
   if [[ -L "$host" ]]; then
     python3 - "$rootfs" "$path" <<'PY'
@@ -830,6 +848,9 @@ while cur.is_symlink():
     except ValueError:
         sys.stderr.write("symlink escapes rootfs\n")
         sys.exit(1)
+if cur.is_dir():
+    sys.stderr.write(f"path is a directory: /{rel}\n")
+    sys.exit(1)
 sys.stdout.buffer.write(cur.read_bytes())
 PY
   else

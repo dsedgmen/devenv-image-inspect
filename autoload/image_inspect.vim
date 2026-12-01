@@ -340,10 +340,12 @@ function! s:listing_view(listing, path) abort
       continue
     endif
     let l:name = s:basename(l:full)
-    if l:typ ==# 'd' || l:full =~# '/$'
-      if l:name !=# '/' | let l:name .= '/' | endif
+    if l:typ ==# 'd' || (l:typ !=# 'l' && l:full =~# '/$')
+      if l:name !=# '/' && l:name !~# '/$' | let l:name .= '/' | endif
       call add(l:shown, 'd  ' . l:name)
     elseif l:typ ==# 'l'
+      " Symlink→dir is emitted with a trailing '/' by the CLI.
+      if l:full =~# '/$' && l:name !~# '/$' | let l:name .= '/' | endif
       call add(l:shown, 'l  ' . l:name)
     else
       call add(l:shown, 'f  ' . l:name)
@@ -628,8 +630,9 @@ function! image_inspect#browser_enter() abort
   endif
   let l:path = l:t.path
   let l:layer = get(b:, 'image_inspect_layer', '')
+  let l:as_dir = l:t.typ ==# 'd' || l:path =~# '/$'
   if l:mode ==# 'layer-list' || l:mode ==# 'layer-search'
-    if l:t.typ ==# 'd' || l:path =~# '/$'
+    if l:as_dir
       let l:p = substitute(l:path, '/$', '', '')
       if empty(l:p) | let l:p = '/' | endif
       call s:render_layer_dir(b:image_inspect_ref, l:layer, l:p, '')
@@ -638,7 +641,8 @@ function! image_inspect#browser_enter() abort
     endif
     return
   endif
-  if l:t.typ ==# 'd' || l:path =~# '/$'
+  " Symlink→dir paths end with '/' from the CLI.
+  if l:as_dir
     let l:p = substitute(l:path, '/$', '', '')
     if empty(l:p) | let l:p = '/' | endif
     call s:render_dir(b:image_inspect_ref, l:p, '')

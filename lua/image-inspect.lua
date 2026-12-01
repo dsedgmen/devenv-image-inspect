@@ -431,12 +431,16 @@ local function listing_view(listing, path)
     local typ, full = parse_fs_line(l)
     if typ and full and full ~= path and full ~= path .. "/" and not (path == "/" and full == "/") then
       local name = basename(full)
-      if typ == "d" or full:sub(-1) == "/" then
-        if name ~= "/" then
+      if typ == "d" or (typ ~= "l" and full:sub(-1) == "/") then
+        if name ~= "/" and name:sub(-1) ~= "/" then
           name = name .. "/"
         end
         table.insert(shown, "d  " .. name)
       elseif typ == "l" then
+        -- Symlink→dir is emitted with a trailing '/' by the CLI.
+        if full:sub(-1) == "/" and name:sub(-1) ~= "/" then
+          name = name .. "/"
+        end
         table.insert(shown, "l  " .. name)
       else
         table.insert(shown, "f  " .. name)
@@ -824,8 +828,9 @@ function M.browser_enter()
   end
   local path = t.path
   local layer = vim.b.image_inspect_layer
+  local as_dir = t.typ == "d" or path:sub(-1) == "/"
   if mode == "layer-list" or mode == "layer-search" then
-    if t.typ == "d" or path:sub(-1) == "/" then
+    if as_dir then
       local p = path:gsub("/$", "")
       if p == "" then
         p = "/"
@@ -836,8 +841,8 @@ function M.browser_enter()
     end
     return
   end
-  -- merged fs list/search
-  if t.typ == "d" or path:sub(-1) == "/" then
+  -- merged fs list/search (symlink→dir paths end with '/')
+  if as_dir then
     local p = path:gsub("/$", "")
     if p == "" then
       p = "/"
