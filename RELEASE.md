@@ -15,14 +15,20 @@ Baseline from [`VERSION`](VERSION).
 
 ## COPR
 
-Project webhook → this repo. Package settings:
+**Packit** (`.packit.yaml`) submits COPR builds — not the GitHub→COPR webhook.
+Webhook auto-rebuild is **off** so creating feature branches/tags does not spam
+rebuilds of `main`.
+
+Package settings (manual / `copr-cli build-package` if needed):
 
 | Field | Value |
 |-------|--------|
 | SCM clone | `https://github.com/dsedgmen/devenv-image-inspect.git` |
 | Spec | `devenv-image-inspect.spec` |
 | Method | **make_srpm** |
-| Auto-rebuild | on |
+| Webhook rebuild | **off** |
+
+Packit triggers: `main` / `release/*` commits, PRs, and GitHub releases.
 
 RPMs: `devenv-image-inspect`, `devenv-image-inspect-neovim`, `devenv-image-inspect-vim`.
 
