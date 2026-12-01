@@ -1,6 +1,7 @@
 # Release & version framework
 
-Used by GitHub Actions, Packit, and **COPR webhooks** (`.copr/Makefile`).
+Used by GitHub Actions and **COPR** (`.copr/Makefile` + filtered webhook).
+Packit is not used.
 
 ## Channels
 
@@ -15,14 +16,30 @@ Baseline from [`VERSION`](VERSION).
 
 ## COPR
 
-Project webhook → this repo. Package settings:
+Package settings:
 
 | Field | Value |
 |-------|--------|
 | SCM clone | `https://github.com/dsedgmen/devenv-image-inspect.git` |
 | Spec | `devenv-image-inspect.spec` |
-| Method | **make_srpm** |
-| Auto-rebuild | on |
+| Method | **make_srpm** (`.copr/Makefile`) |
+| Webhook rebuild | **on** |
+
+GitHub cannot filter classic COPR webhooks by branch (a `create`/`push` hook
+rebuilds on every feature branch). Instead, [`.github/workflows/copr-webhook.yml`](.github/workflows/copr-webhook.yml)
+forwards the push payload to the package webhook **only** for:
+
+- pushes to `main` → beta builds
+- version tags (`X.Y.Z`, `vX.Y.Z`, optional `-rc.N`) → stable/rc builds
+
+Requires repository secret `COPR_WEBHOOK_URL` (COPR → project Integrations →
+package URL ending in `/devenv-image-inspect/`).
+
+Manual rebuild:
+
+```bash
+copr-cli build-package dsedgmen/devenv --name devenv-image-inspect
+```
 
 RPMs: `devenv-image-inspect`, `devenv-image-inspect-neovim`, `devenv-image-inspect-vim`.
 
@@ -33,6 +50,7 @@ RPMs: `devenv-image-inspect`, `devenv-image-inspect-neovim`, `devenv-image-inspe
 | `rpm.yml` | main / release / PRs |
 | `release.yml` | version tags, or Actions UI (`workflow_dispatch`) |
 | `security.yml` | push/PR (+ schedule) |
+| `copr-webhook.yml` | `main` + version tags → COPR |
 
 ### Release from the Actions UI
 
