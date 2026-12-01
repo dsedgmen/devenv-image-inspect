@@ -1,6 +1,7 @@
 # Release & version framework
 
-Used by GitHub Actions, Packit, and **COPR webhooks** (`.copr/Makefile`).
+Used by GitHub Actions and COPR **manual** SCM builds (`.copr/Makefile`).
+No Packit jobs and no GitHub→COPR webhook auto-rebuild.
 
 ## Channels
 
@@ -15,20 +16,21 @@ Baseline from [`VERSION`](VERSION).
 
 ## COPR
 
-**Packit** (`.packit.yaml`) submits COPR builds — not the GitHub→COPR webhook.
-Webhook auto-rebuild is **off** so creating feature branches/tags does not spam
-rebuilds of `main`.
+Rebuilds are **manual** (webhook rebuild **off**; no Packit). Typical:
 
-Package settings (manual / `copr-cli build-package` if needed):
+```bash
+copr-cli build-package dsedgmen/devenv --name devenv-image-inspect
+```
+
+Package settings:
 
 | Field | Value |
 |-------|--------|
 | SCM clone | `https://github.com/dsedgmen/devenv-image-inspect.git` |
 | Spec | `devenv-image-inspect.spec` |
-| Method | **make_srpm** |
+| Method | **make_srpm** (`.copr/Makefile`) |
+| Committish | `main` (or a tag when building a release) |
 | Webhook rebuild | **off** |
-
-Packit triggers: `main` / `release/*` commits, PRs, and GitHub releases.
 
 RPMs: `devenv-image-inspect`, `devenv-image-inspect-neovim`, `devenv-image-inspect-vim`.
 
