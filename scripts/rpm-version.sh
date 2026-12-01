@@ -76,11 +76,25 @@ apply_ref() {
     CHANNEL="beta"
     VERSION="$BASE"
     RELEASE="0.${DATE}git${SHORT}.beta"
+  elif [[ "$REF" == refs/pull/* ]]; then
+    # RPM Release forbids '-'; map pull/N/merge → prN
+    CHANNEL="beta"
+    VERSION="$BASE"
+    local PR_NUM
+    PR_NUM="$(echo "$REF" | sed -n 's#^refs/pull/\([0-9][0-9]*\)/.*#\1#p')"
+    RELEASE="0.${DATE}git${SHORT}.pr${PR_NUM:-snap}"
   else
     CHANNEL="beta"
     VERSION="$BASE"
     local SAFE_BRANCH
-    SAFE_BRANCH="$(echo "$REF_NAME" | tr '/_' '-' | tr -cd '[:alnum:].-' | cut -c1-32)"
+    # RPM Release allows only [A-Za-z0-9._] — no '-'
+    SAFE_BRANCH="$(
+      echo "$REF_NAME" |
+        tr '/_-' '.' |
+        tr -cd '[:alnum:].' |
+        sed -e 's/\.\+/./g' -e 's/^\.//' -e 's/\.$//' |
+        cut -c1-32
+    )"
     RELEASE="0.${DATE}git${SHORT}.${SAFE_BRANCH:-snap}"
   fi
   DIST_VERSION="$VERSION"

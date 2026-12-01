@@ -4,7 +4,12 @@ devenv-image-inspect quick reference
 CLI
   devenv-image-inspect meta <ref>
   devenv-image-inspect history <ref>
-  devenv-image-inspect fs <ref> [path]
+  devenv-image-inspect fs <ref> [path] [depth]
+  devenv-image-inspect find <ref> <pattern> [path]
+  devenv-image-inspect layers <ref>
+  devenv-image-inspect layer-fs <ref> <idx> [path] [depth]
+  devenv-image-inspect layer-find <ref> <idx> <pattern> [path]
+  devenv-image-inspect layer-cat <ref> <idx> <path>
   devenv-image-inspect cat <ref> <path>
   devenv-image-inspect export <ref> [outdir]
 
@@ -13,19 +18,29 @@ Vim / Neovim commands
   :ImageMeta [ref]
   :ImageHistory [ref]
   :ImageFs [ref] [path]
+  :ImageLayers [ref]
+  :ImageLayers [ref] [idx] [path]
+  :ImageFind [ref] [pattern]
   :ImageExport [ref] [outdir]
 
 Keys (default)
   <Leader>ii  inspect
   <Leader>im  meta
   <Leader>ih  history
-  <Leader>if  fs
+  <Leader>if  fs (merged)
+  <Leader>il  layers
+  <Leader>i/  find
   <Leader>ie  export
 
-Fs browser buffer
-  <CR>  enter dir / open file
-  -     parent directory
-  q     close
+Browser buffer (single pane)
+  <CR>/l/o   open dir / file / layer (in place)
+  -/h/u/<BS> parent or back
+  s / /      search (merged or current layer)
+  L          layer list
+  F          merged filesystem
+  g          go to path
+  R          refresh
+  q          close
 
 Neovim setup
   require("image-inspect").setup()
@@ -33,4 +48,6 @@ Neovim setup
 Env
   DEVENV_IMAGE_INSPECT_DIR   repo root
   DEVENV_IMAGE_ENGINE        podman|docker
-  DEVENV_IMAGE_FS_MAXDEPTH   find depth (default 2)
+  DEVENV_IMAGE_FS_MAXDEPTH   find depth for fs (default 2)
+  DEVENV_IMAGE_FIND_LIMIT    max search matches (default 2000)
+  DEVENV_IMAGE_LAYER_CACHE   layer extract cache root

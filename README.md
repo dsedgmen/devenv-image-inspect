@@ -16,7 +16,9 @@ from **Vim** and **Neovim**. Podman-first (docker fallback).
 | `:ImageInspect [ref]` | Overview buffer (meta + key shortcuts) |
 | `:ImageMeta [ref]` | Config / labels / env (JSON) |
 | `:ImageHistory [ref]` | Layer history + recovered Dockerfile |
-| `:ImageFs [ref] [path]` | Filesystem browser (`<CR>` open, `-` parent) |
+| `:ImageFs [ref] [path]` | Merged filesystem browser (single pane) |
+| `:ImageLayers [ref]` | Per-layer explorer (`<CR>` opens one layer) |
+| `:ImageFind [ref] [pattern]` | Search merged image paths |
 | `:ImageExport [ref] [outdir]` | Export `meta.json`, history, `rootfs/` |
 
 CLI (same backend):
@@ -25,6 +27,11 @@ CLI (same backend):
 devenv-image-inspect meta quay.io/fedora/fedora:latest
 devenv-image-inspect history fedora:latest
 devenv-image-inspect fs fedora:latest /etc
+devenv-image-inspect find fedora:latest image-references
+devenv-image-inspect layers fedora:latest
+devenv-image-inspect layer-fs fedora:latest 0 /etc
+devenv-image-inspect layer-find fedora:latest 0 os-release
+devenv-image-inspect layer-cat fedora:latest 0 /etc/os-release
 devenv-image-inspect cat fedora:latest /etc/os-release
 devenv-image-inspect export fedora:latest ./out
 ```
@@ -37,7 +44,24 @@ devenv-image-inspect export fedora:latest ./out
 | `<Leader>im` | ImageMeta |
 | `<Leader>ih` | ImageHistory |
 | `<Leader>if` | ImageFs |
+| `<Leader>il` | ImageLayers |
+| `<Leader>i/` | ImageFind |
 | `<Leader>ie` | ImageExport |
+
+Browser buffer (one reusable pane; merged fs or layers):
+
+| Key | Action |
+|-----|--------|
+| `<CR>` / `l` / `o` | Open dir, file, or layer in place |
+| `-` / `h` / `u` / `<BS>` | Parent / back (layer root → layer list) |
+| `s` / `/` | Search under current path (or in current layer) |
+| `L` | Switch to layer list |
+| `F` | Switch to merged filesystem |
+| `g` | Go to path |
+| `R` | Refresh |
+| `q` | Close browser |
+
+Layer extract is cached under `~/.cache/devenv-image-inspect/layers/` (override with `DEVENV_IMAGE_LAYER_CACHE`).
 
 Disable with `let g:image_inspect_map_keys = 0` (Vim) or
 `require("image-inspect").setup({ map_keys = false })` (Neovim).
