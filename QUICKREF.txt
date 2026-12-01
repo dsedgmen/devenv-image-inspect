@@ -11,7 +11,15 @@ CLI
   devenv-image-inspect layer-find <ref> <idx> <pattern> [path]
   devenv-image-inspect layer-cat <ref> <idx> <path>
   devenv-image-inspect cat <ref> <path>
+  devenv-image-inspect merge <ref> [outdir]
   devenv-image-inspect export <ref> [outdir]
+  devenv-image-inspect tags <ref>
+  devenv-image-inspect status <ref>
+  devenv-image-inspect pull <ref>
+  devenv-image-inspect resolve <ref>
+  devenv-image-inspect --pull <cmd> <ref>   # non-interactive pull if missing
+
+  devenv-image-merge-layers <oci-dir> <rootfs-out>
 
 Vim / Neovim commands
   :ImageInspect [ref]
@@ -50,4 +58,10 @@ Env
   DEVENV_IMAGE_ENGINE        podman|docker
   DEVENV_IMAGE_FS_MAXDEPTH   find depth for fs (default 2)
   DEVENV_IMAGE_FIND_LIMIT    max search matches (default 2000)
-  DEVENV_IMAGE_LAYER_CACHE   layer extract cache root
+  DEVENV_IMAGE_LAYER_CACHE   skopeo OCI + merged rootfs cache root
+
+  DEVENV_IMAGE_PULL=1        auto-confirm remote pull
+
+Requires
+  skopeo, and podman (preferred) or docker
+  local first; confirm (or --pull) before remote retrieve

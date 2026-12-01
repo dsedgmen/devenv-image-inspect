@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Merge an OCI image layout's layers into a flattened rootfs.
+
+Usage:
+  devenv-image-merge-layers <oci-dir> <rootfs-out>
+  devenv-image-merge-layers --oci <oci-dir> --out <rootfs-out> [--tag TAG]
+
+Reads index.json / manifest, applies layer blobs oldest→newest, and honors
+OCI/AUFS whiteouts (.wh.* and opaque .wh..wh..opq). Does not run containers.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"devenv-image-merge-layers: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def load_json(path: Path) -> Any:
+    with path.open() as f:
+        return json.load(f)
+
+
+def blob_path(oci_dir: Path, digest: str) -> Path:
+    if not digest.startswith("sha256:"):
+        die(f"unsupported digest: {digest}")
+    return oci_dir / "blobs" / "sha256" / digest[len("sha256:") :]
+
+
+def select_manifest(oci_dir: Path, tag: str | None) -> dict[str, Any]:
+    index_path = oci_dir / "index.json"
+    if not index_path.is_file():
+        die(f"missing OCI index: {index_path}")
+    index = load_json(index_path)
+    manifests = index.get("manifests") or []
+    if not manifests:
+        die("OCI index has no manifests")
+
+    chosen = None
+    if tag:
+        for m in manifests:
+            ann = m.get("annotations") or {}
+            ref = ann.get("org.opencontainers.image.ref.name") or ""
+            if ref == tag or ref.endswith(":" + tag) or ref == "latest" and tag == "latest":
+                chosen = m
+                break
+            if tag in ref:
+                chosen = m
+                break
+    if chosen is None:
+        chosen = manifests[0]
+
+    digest = chosen.get("digest")
+    if not digest:
+        die("manifest descriptor missing digest")
+    man_path = blob_path(oci_dir, digest)
+    if not man_path.is_file():
+        die(f"manifest blob missing: {man_path}")
+    man = load_json(man_path)
+    # Image index nesting (rare for single-arch local copy)
+    if man.get("mediaType", "").endswith("index.v1+json") or "manifests" in man and "layers" not in man:
+        inner = (man.get("manifests") or [None])[0]
+        if not inner:
+            die("nested index has no manifests")
+        man = load_json(blob_path(oci_dir, inner["digest"]))
+    if "layers" not in man:
+        die("image manifest has no layers")
+    return man
+
+
+def safe_join(root: Path, rel: str) -> Path | None:
+    rel = rel.lstrip("/")
+    if not rel or rel.endswith("/"):
+        rel = rel.rstrip("/")
+    parts = []
+    for p in Path(rel).parts:
+        if p in ("", "."):
+            continue
+        if p == "..":
+            return None
+        parts.append(p)
+    out = root.joinpath(*parts) if parts else root
+    try:
+        out.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return out
+
+
+def remove_path(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def apply_whiteout(root: Path, name: str) -> bool:
+    """Handle whiteout entries. Returns True if consumed as whiteout."""
+    base = os.path.basename(name.rstrip("/"))
+    parent = os.path.dirname(name.rstrip("/"))
+    if base == ".wh..wh..opq":
+        # Opaque dir: wipe previous contents of parent
+        dest_parent = safe_join(root, parent) if parent else root
+        if dest_parent is None:
+            return True
+        if dest_parent.is_dir():
+            for child in list(dest_parent.iterdir()):
+                remove_path(child)
+        return True
+    if base.startswith(".wh."):
+        target_name = base[4:]
+        rel = f"{parent}/{target_name}" if parent else target_name
+        dest = safe_join(root, rel)
+        if dest is not None:
+            remove_path(dest)
+        return True
+    return False
+
+
+def extract_layer(root: Path, layer_file: Path) -> None:
+    with tarfile.open(layer_file, mode="r:*") as tf:
+        for member in tf:
+            name = member.name.lstrip("./")
+            if not name:
+                continue
+            if apply_whiteout(root, name):
+                continue
+            dest = safe_join(root, name)
+            if dest is None:
+                continue
+            # Ensure parent exists
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if member.issym() or member.islnk():
+                remove_path(dest)
+                try:
+                    if member.issym():
+                        dest.symlink_to(member.linkname)
+                    else:
+                        # hardlink: copy file content instead of linking across layers
+                        src = tf.extractfile(member)
+                        if src is None:
+                            continue
+                        with dest.open("wb") as out:
+                            shutil.copyfileobj(src, out)
+                except OSError:
+                    continue
+            elif member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                remove_path(dest)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with dest.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                try:
+                    os.chmod(dest, member.mode & 0o777)
+                except OSError:
+                    pass
+
+
+def merge(oci_dir: Path, out_dir: Path, tag: str | None) -> None:
+    man = select_manifest(oci_dir, tag)
+    layers = man.get("layers") or []
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for i, layer in enumerate(layers):
+        digest = layer.get("digest")
+        if not digest:
+            die(f"layer {i} missing digest")
+        blob = blob_path(oci_dir, digest)
+        if not blob.is_file():
+            die(f"layer blob missing: {blob}")
+        extract_layer(out_dir, blob)
+
+    # Host-safe perms for browsing/deletion
+    for dirpath, dirnames, filenames in os.walk(out_dir):
+        try:
+            os.chmod(dirpath, 0o700)
+        except OSError:
+            pass
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            try:
+                if not os.path.islink(fp):
+                    os.chmod(fp, 0o600)
+            except OSError:
+                pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("oci_dir", nargs="?", help="OCI layout directory")
+    p.add_argument("rootfs_out", nargs="?", help="Output rootfs directory")
+    p.add_argument("--oci", dest="oci_opt", help="OCI layout directory")
+    p.add_argument("--out", dest="out_opt", help="Output rootfs directory")
+    p.add_argument("--tag", default=None, help="Optional OCI ref name / tag")
+    args = p.parse_args(argv)
+
+    oci = args.oci_opt or args.oci_dir
+    out = args.out_opt or args.rootfs_out
+    if not oci or not out:
+        p.print_help()
+        return 2
+
+    oci_dir = Path(oci)
+    out_dir = Path(out)
+    if not oci_dir.is_dir():
+        die(f"OCI dir not found: {oci_dir}")
+
+    merge(oci_dir, out_dir, args.tag)
+    print(str(out_dir.resolve()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

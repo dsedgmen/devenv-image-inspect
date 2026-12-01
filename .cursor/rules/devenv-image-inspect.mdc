@@ -6,8 +6,9 @@ alwaysApply: true
 
 # devenv-image-inspect
 
-- CLI in `bin/devenv-image-inspect` owns podman/docker; editors only shell out.
+- CLI in `bin/devenv-image-inspect` owns podman/docker + skopeo; editors only shell out.
+- Flatten via `bin/devenv-image-merge-layers` (OCI whiteouts); no container run for fs.
 - Keep command names: ImageInspect, ImageMeta, ImageHistory, ImageFs, ImageExport.
 - Neovim module: `require("image-inspect")` + `setup()`.
-- Do not commit secrets. Do not pull remote images implicitly.
-- Packaging: VERSION + scripts/rpm-version.sh + COPR make_srpm pattern.
+- Do not commit secrets. Pull remote images only after confirm / `--pull` / `DEVENV_IMAGE_PULL=1`.
+- Packaging: VERSION + scripts/rpm-version.sh + COPR make_srpm pattern; Requires skopeo.

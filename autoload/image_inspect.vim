@@ -59,6 +59,99 @@ function! s:run(args) abort
   return l:out
 endfunction
 
+function! s:json_decode(lines) abort
+  if empty(a:lines)
+    return {}
+  endif
+  try
+    return json_decode(join(a:lines, "\n"))
+  catch
+    echohl ErrorMsg | echomsg 'image-inspect: failed to parse CLI JSON' | echohl None
+    return {}
+  endtry
+endfunction
+
+function! s:pick_tag(repo, local_tags, remote_tags) abort
+  let l:labels = []
+  let l:values = []
+  let l:seen = {}
+  for l:t in a:local_tags
+    call add(l:labels, l:t . ' (local)')
+    call add(l:values, l:t)
+    let l:seen[l:t] = 1
+  endfor
+  for l:t in a:remote_tags
+    if !has_key(l:seen, l:t)
+      call add(l:labels, l:t)
+      call add(l:values, l:t)
+      let l:seen[l:t] = 1
+    endif
+  endfor
+  if empty(l:values)
+    echohl ErrorMsg | echomsg 'image-inspect: no tags for ' . a:repo | echohl None
+    return ''
+  endif
+  if len(l:values) == 1
+    return l:values[0]
+  endif
+  if len(l:values) <= 30
+    let l:choices = ['Select tag for ' . a:repo . ':']
+    let l:i = 0
+    while l:i < len(l:labels)
+      call add(l:choices, printf('%d. %s', l:i + 1, l:labels[l:i]))
+      let l:i += 1
+    endwhile
+    let l:n = inputlist(l:choices)
+    if l:n < 1 || l:n > len(l:values)
+      return ''
+    endif
+    return l:values[l:n - 1]
+  endif
+  let l:default = get(a:local_tags, 0, 'latest')
+  return input('Tag for ' . a:repo . ': ', l:default)
+endfunction
+
+" Resolve ref, pick tag if needed, confirm remote pull. Returns local ref or ''.
+function! image_inspect#ensure_ref(...) abort
+  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  if empty(l:ref)
+    return ''
+  endif
+  let l:st = s:json_decode(s:run('--no-remote-tags status ' . s:shellesc(l:ref)))
+  if empty(l:st)
+    return ''
+  endif
+  if !get(l:st, 'Explicit', 0)
+    echomsg 'image-inspect: checking tags for ' . l:st.Repository . '…'
+    let l:taginfo = s:json_decode(s:run('tags --json ' . s:shellesc(l:st.Repository)))
+    if empty(l:taginfo)
+      return ''
+    endif
+    let l:tag = s:pick_tag(l:st.Repository, get(l:taginfo, 'LocalTags', []), get(l:taginfo, 'RemoteTags', []))
+    if empty(l:tag)
+      return ''
+    endif
+    let l:ref = l:st.Repository . ':' . l:tag
+    let l:st = s:json_decode(s:run('--no-remote-tags status ' . s:shellesc(l:ref)))
+    if empty(l:st)
+      return ''
+    endif
+  endif
+  if get(l:st, 'Local', 0)
+    return l:st.Ref
+  endif
+  let l:ans = confirm("Image not found locally:\n" . l:ref . "\n\nPull from registry?", "&Yes\n&No", 2)
+  if l:ans != 1
+    return ''
+  endif
+  echomsg 'image-inspect: pulling ' . l:ref . '…'
+  let l:out = s:run('pull ' . s:shellesc(l:ref))
+  if empty(l:out)
+    return ''
+  endif
+  return l:out[-1]
+endfunction
+
 function! s:open_buf(name, lines, filetype) abort
   execute 'silent! botright new' fnameescape(a:name)
   setlocal buftype=nofile bufhidden=wipe noswapfile nobuflisted nowrap
@@ -366,25 +459,25 @@ function! s:render_layer_search(ref, layer, query, from_path) abort
 endfunction
 
 function! image_inspect#meta(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
-  let l:lines = s:run('meta ' . s:shellesc(l:ref))
+  let l:lines = s:run('--no-remote-tags meta ' . s:shellesc(l:ref))
   if empty(l:lines) | return | endif
   call s:open_buf('image-meta://' . l:ref, l:lines, 'json')
 endfunction
 
 function! image_inspect#history(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
-  let l:lines = s:run('history ' . s:shellesc(l:ref))
+  let l:lines = s:run('--no-remote-tags history ' . s:shellesc(l:ref))
   if empty(l:lines) | return | endif
   call s:open_buf('image-history://' . l:ref, l:lines, 'dockerfile')
 endfunction
 
 function! image_inspect#inspect(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
-  let l:meta = s:run('meta ' . s:shellesc(l:ref))
+  let l:meta = s:run('--no-remote-tags meta ' . s:shellesc(l:ref))
   if empty(l:meta) | return | endif
   let l:lines = [
         \ '# ImageInspect: ' . l:ref,
@@ -402,7 +495,7 @@ function! image_inspect#inspect(...) abort
 endfunction
 
 function! image_inspect#fs(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
   let l:path = get(a:000, 1, '/')
   if empty(l:path) | let l:path = '/' | endif
@@ -410,7 +503,7 @@ function! image_inspect#fs(...) abort
 endfunction
 
 function! image_inspect#layers(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
   call s:render_layers(l:ref, '')
 endfunction
@@ -424,7 +517,7 @@ function! image_inspect#layers_cmd(...) abort
 endfunction
 
 function! image_inspect#layer_fs(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
   let l:layer = get(a:000, 1, '')
   if empty(l:layer)
@@ -622,7 +715,7 @@ function! image_inspect#find(...) abort
   elseif a:0 == 1
     let l:pattern = a:1
   endif
-  let l:ref = image_inspect#resolve_ref(l:ref)
+  let l:ref = image_inspect#ensure_ref(l:ref)
   if empty(l:ref) | return | endif
   if empty(l:pattern)
     let l:pattern = input('Search image files: ')
@@ -632,10 +725,10 @@ function! image_inspect#find(...) abort
 endfunction
 
 function! image_inspect#export(...) abort
-  let l:ref = image_inspect#resolve_ref(get(a:000, 0, ''))
+  let l:ref = image_inspect#ensure_ref(get(a:000, 0, ''))
   if empty(l:ref) | return | endif
   let l:outdir = get(a:000, 1, '')
-  let l:args = 'export ' . s:shellesc(l:ref)
+  let l:args = '--no-remote-tags export ' . s:shellesc(l:ref)
   if !empty(l:outdir)
     let l:args .= ' ' . s:shellesc(l:outdir)
   endif

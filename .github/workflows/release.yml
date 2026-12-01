@@ -49,7 +49,7 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          chmod +x ./scripts/rpm-version.sh bin/devenv-image-inspect install.sh
+          chmod +x ./scripts/rpm-version.sh bin/devenv-image-inspect bin/devenv-image-merge-layers install.sh
 
           # UI dispatch: treat the provided tag as the release ref (stable/rc).
           if [[ -n "${INPUT_TAG:-}" ]]; then
