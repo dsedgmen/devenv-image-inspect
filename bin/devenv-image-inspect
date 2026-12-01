@@ -5,6 +5,8 @@ set -euo pipefail
 
 PROG="$(basename "$0")"
 FS_MAXDEPTH="${DEVENV_IMAGE_FS_MAXDEPTH:-2}"
+FIND_LIMIT="${DEVENV_IMAGE_FIND_LIMIT:-2000}"
+LAYER_CACHE_ROOT="${DEVENV_IMAGE_LAYER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/devenv-image-inspect/layers}"
 
 usage() {
   cat <<EOF
@@ -13,13 +15,20 @@ Usage: $PROG <command> <image-ref> [args...]
 Commands:
   meta <ref>              Image config/labels/env (pretty JSON)
   history <ref>           Layer history + Dockerfile.recovered text
-  fs <ref> [path]         Directory listing (default /, depth $FS_MAXDEPTH)
+  fs <ref> [path] [depth] Directory listing (default /, depth $FS_MAXDEPTH)
+  find <ref> <pattern> [path]  Search paths (iname, default path /, max $FIND_LIMIT)
   cat <ref> <path>        File contents from image
+  layers <ref>            List filesystem layers (index, digest, size, created_by)
+  layer-fs <ref> <idx> [path] [depth]  Browse one layer (0=base)
+  layer-find <ref> <idx> <pattern> [path]  Search within one layer
+  layer-cat <ref> <idx> <path>  Read a file from one layer
   export <ref> <outdir>   Write meta.json, history.txt, Dockerfile.recovered, rootfs/
 
 Environment:
   DEVENV_IMAGE_ENGINE       Force engine: podman | docker
   DEVENV_IMAGE_FS_MAXDEPTH  Max find depth for fs (default 2)
+  DEVENV_IMAGE_FIND_LIMIT   Max find matches (default 2000)
+  DEVENV_IMAGE_LAYER_CACHE  Layer extract cache root
 EOF
 }
 
@@ -165,9 +174,11 @@ cmd_history() {
 cmd_fs() {
   local ref="$1"
   local path="${2:-/}"
+  local depth="${3:-$FS_MAXDEPTH}"
   require_ref "$ref"
   require_image "$ref"
   [[ "$path" == /* ]] || path="/$path"
+  [[ "$depth" =~ ^[0-9]+$ ]] || die "fs depth must be an integer"
   # Portable listing: mark dirs with trailing /
   # Script body is single-quoted on purpose; path/depth arrive as $1/$2 below.
   # shellcheck disable=SC2016
@@ -198,7 +209,42 @@ find . -maxdepth "$depth" ! -name . 2>/dev/null | sort | while IFS= read -r p; d
     echo "f	$full"
   fi
 done
-' _ "$path" "$FS_MAXDEPTH" || die "failed to list $path in $ref"
+' _ "$path" "$depth" || die "failed to list $path in $ref"
+}
+
+cmd_find() {
+  local ref="$1"
+  local pattern="${2:-}"
+  local path="${3:-/}"
+  require_ref "$ref"
+  [[ -n "$pattern" ]] || die "search pattern required"
+  require_image "$ref"
+  [[ "$path" == /* ]] || path="/$path"
+  # shellcheck disable=SC2016
+  "$ENGINE" run --rm --entrypoint '' "$ref" sh -c '
+path="$1"
+pat="$2"
+limit="$3"
+case "$path" in
+  /) ;;
+  */) ;;
+  *) path="${path}/" ;;
+esac
+# BusyBox/GNU find: iname substring; classify each hit
+find "$path" -iname "*${pat}*" 2>/dev/null | head -n "$limit" | while IFS= read -r full; do
+  [ -z "$full" ] && continue
+  if [ -d "$full" ]; then
+    case "$full" in
+      */) echo "d	$full" ;;
+      *) echo "d	${full}/" ;;
+    esac
+  elif [ -L "$full" ]; then
+    echo "l	$full"
+  else
+    echo "f	$full"
+  fi
+done
+' _ "$path" "$pattern" "$FIND_LIMIT" || die "failed to search $path in $ref"
 }
 
 cmd_cat() {
@@ -245,6 +291,299 @@ cmd_export() {
   echo "$outdir"
 }
 
+image_id() {
+  local ref="$1"
+  local id
+  id="$("$ENGINE" image inspect -f '{{.Id}}' "$ref")"
+  id="${id#sha256:}"
+  echo "$id"
+}
+
+layer_cache_dir() {
+  local ref="$1"
+  echo "$LAYER_CACHE_ROOT/$(image_id "$ref")"
+}
+
+# Extract docker-archive once per image id; prints cache dir on stdout.
+ensure_layer_cache() {
+  local ref="$1"
+  local dir
+  dir="$(layer_cache_dir "$ref")"
+  if [[ -f "$dir/.ready" && -f "$dir/manifest.json" ]]; then
+    echo "$dir"
+    return
+  fi
+  mkdir -p "$dir"
+  echo "$PROG: caching layers for $ref → $dir (first time may take a while)" >&2
+  local archive="$dir/image.tar"
+  if [[ "$ENGINE" == "podman" ]]; then
+    "$ENGINE" save --quiet --format docker-archive -o "$archive" "$ref" ||
+      die "failed to save $ref"
+  else
+    "$ENGINE" save -o "$archive" "$ref" || die "failed to save $ref"
+  fi
+  tar -xf "$archive" -C "$dir" || die "failed to unpack saved archive"
+  rm -f "$archive"
+  [[ -f "$dir/manifest.json" ]] || die "saved archive missing manifest.json"
+  : >"$dir/.ready"
+  echo "$dir"
+}
+
+layer_tar_for_index() {
+  local dir="$1"
+  local idx="$2"
+  python3 - "$dir" "$idx" <<'PY'
+import json, os, sys
+cache, idx_s = sys.argv[1], sys.argv[2]
+try:
+    idx = int(idx_s)
+except ValueError:
+    sys.stderr.write("layer index must be an integer\n")
+    sys.exit(2)
+manifest = json.load(open(os.path.join(cache, "manifest.json")))
+entry = manifest[0] if isinstance(manifest, list) else manifest
+layers = entry.get("Layers") or []
+if idx < 0 or idx >= len(layers):
+    sys.stderr.write(f"layer index out of range: {idx} (0..{len(layers)-1})\n")
+    sys.exit(2)
+rel = layers[idx]
+path = os.path.join(cache, rel)
+if not os.path.isfile(path):
+    sys.stderr.write(f"layer tar missing: {rel}\n")
+    sys.exit(2)
+print(path)
+PY
+}
+
+cmd_layers() {
+  local ref="$1"
+  require_ref "$ref"
+  require_image "$ref"
+  local dir
+  dir="$(ensure_layer_cache "$ref")"
+  local hist_json
+  hist_json="$("$ENGINE" history --format json --no-trunc "$ref" 2>/dev/null || true)"
+  LAYER_CACHE="$dir" HIST_JSON="$hist_json" python3 <<'PY'
+import json, os, sys
+
+cache = os.environ["LAYER_CACHE"]
+manifest = json.load(open(os.path.join(cache, "manifest.json")))
+entry = manifest[0] if isinstance(manifest, list) else manifest
+layers = entry.get("Layers") or []
+
+hist_raw = os.environ.get("HIST_JSON") or "[]"
+try:
+    hist = json.loads(hist_raw) if hist_raw.strip() else []
+except json.JSONDecodeError:
+    hist = []
+if isinstance(hist, dict):
+    hist = [hist]
+# history is newest-first; pair non-zero-size steps oldest-first onto fs layers
+steps = list(reversed(hist))
+created = []
+for h in steps:
+    size = h.get("size") or h.get("Size") or 0
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        size = 0
+    if size == 0:
+        continue
+    created.append(h.get("CreatedBy") or h.get("created_by") or "")
+
+print("# INDEX\tDIGEST\tSIZE\tCREATED_BY")
+for i, rel in enumerate(layers):
+    path = os.path.join(cache, rel)
+    digest = rel[:-4] if rel.endswith(".tar") else rel
+    if not digest.startswith("sha256:"):
+        digest = "sha256:" + digest
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    by = created[i] if i < len(created) else ""
+    by = " ".join(by.split())
+    print(f"{i}\t{digest}\t{size}\t{by}")
+PY
+}
+
+cmd_layer_fs() {
+  local ref="$1"
+  local idx="${2:-}"
+  local path="${3:-/}"
+  local depth="${4:-1}"
+  require_ref "$ref"
+  [[ -n "$idx" ]] || die "layer index required (0-based)"
+  require_image "$ref"
+  [[ "$path" == /* ]] || path="/$path"
+  [[ "$depth" =~ ^[0-9]+$ ]] || die "depth must be an integer"
+  local dir tar
+  dir="$(ensure_layer_cache "$ref")"
+  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  LAYER_TAR="$tar" LAYER_PATH="$path" LAYER_DEPTH="$depth" python3 <<'PY'
+import os, sys, tarfile
+
+tar_path = os.environ["LAYER_TAR"]
+path = os.environ["LAYER_PATH"]
+depth = int(os.environ["LAYER_DEPTH"])
+prefix = path.strip("/")  # "" for root
+
+def norm(name: str) -> str:
+    name = name.lstrip("./")
+    return name
+
+kids = {}  # name -> ("d"|"f"|"l")
+with tarfile.open(tar_path, "r:*") as tf:
+    # self
+    if path == "/" or path.endswith("/"):
+        print(f"d\t{path if path.endswith('/') or path=='/' else path+'/'}")
+    else:
+        print(f"d\t{path}/")
+    for m in tf.getmembers():
+        name = norm(m.name)
+        if not name or name.endswith("/"):
+            name = name.rstrip("/")
+        if prefix:
+            if name == prefix:
+                continue
+            if not name.startswith(prefix + "/"):
+                continue
+            rest = name[len(prefix) + 1 :]
+        else:
+            rest = name
+        if not rest:
+            continue
+        parts = rest.split("/")
+        if len(parts) > depth:
+            # still record intermediate dirs within depth
+            parts = parts[:depth]
+            is_dir = True
+        else:
+            is_dir = len(parts) > 1 or m.isdir() or m.name.endswith("/")
+            if len(parts) > 1:
+                is_dir = True
+                parts = parts[:1]
+                # for depth==1 collapse to first component
+        if depth == 1:
+            first = parts[0]
+            full = f"/{prefix}/{first}".replace("//", "/") if prefix else f"/{first}"
+            if len(rest.split("/")) > 1 or m.isdir() or m.name.endswith("/"):
+                kids[full] = "d"
+            else:
+                typ = "l" if m.issym() or m.islnk() else "f"
+                # don't downgrade dir
+                if kids.get(full) != "d":
+                    kids[full] = typ
+        else:
+            # general depth: expose path at this depth
+            rel = "/".join(parts)
+            full = f"/{prefix}/{rel}".replace("//", "/") if prefix else f"/{rel}"
+            if is_dir or len(rest.split("/")) > len(parts):
+                kids[full] = "d"
+            else:
+                typ = "l" if m.issym() or m.islnk() else "f"
+                if kids.get(full) != "d":
+                    kids[full] = typ
+
+for full in sorted(kids):
+    typ = kids[full]
+    if typ == "d":
+        print(f"d\t{full.rstrip('/')}/")
+    else:
+        print(f"{typ}\t{full}")
+PY
+}
+
+cmd_layer_find() {
+  local ref="$1"
+  local idx="${2:-}"
+  local pattern="${3:-}"
+  local path="${4:-/}"
+  require_ref "$ref"
+  [[ -n "$idx" ]] || die "layer index required (0-based)"
+  [[ -n "$pattern" ]] || die "search pattern required"
+  require_image "$ref"
+  [[ "$path" == /* ]] || path="/$path"
+  local dir tar
+  dir="$(ensure_layer_cache "$ref")"
+  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  LAYER_TAR="$tar" LAYER_PATH="$path" LAYER_PAT="$pattern" LAYER_LIMIT="$FIND_LIMIT" python3 <<'PY'
+import fnmatch, os, sys, tarfile
+
+tar_path = os.environ["LAYER_TAR"]
+path = os.environ["LAYER_PATH"]
+pat = os.environ["LAYER_PAT"].lower()
+limit = int(os.environ.get("LAYER_LIMIT") or "2000")
+prefix = path.strip("/")
+count = 0
+with tarfile.open(tar_path, "r:*") as tf:
+    for m in tf.getmembers():
+        name = m.name.lstrip("./").rstrip("/")
+        if not name:
+            continue
+        if prefix and not (name == prefix or name.startswith(prefix + "/")):
+            continue
+        base = name.split("/")[-1]
+        if pat not in name.lower() and pat not in base.lower() and not fnmatch.fnmatch(base.lower(), f"*{pat}*"):
+            continue
+        full = "/" + name
+        if m.isdir() or m.name.endswith("/"):
+            print(f"d\t{full}/")
+        elif m.issym() or m.islnk():
+            print(f"l\t{full}")
+        else:
+            print(f"f\t{full}")
+        count += 1
+        if count >= limit:
+            break
+PY
+}
+
+cmd_layer_cat() {
+  local ref="$1"
+  local idx="${2:-}"
+  local path="${3:-}"
+  require_ref "$ref"
+  [[ -n "$idx" ]] || die "layer index required (0-based)"
+  [[ -n "$path" ]] || die "path required for layer-cat"
+  require_image "$ref"
+  [[ "$path" == /* ]] || path="/$path"
+  local dir tar
+  dir="$(ensure_layer_cache "$ref")"
+  tar="$(layer_tar_for_index "$dir" "$idx")" || exit $?
+  LAYER_TAR="$tar" LAYER_PATH="$path" python3 <<'PY'
+import os, sys, tarfile
+
+tar_path = os.environ["LAYER_TAR"]
+path = os.environ["LAYER_PATH"].lstrip("/")
+with tarfile.open(tar_path, "r:*") as tf:
+    member = None
+    for cand in (path, "./" + path, path + "/"):
+        try:
+            member = tf.getmember(cand)
+            break
+        except KeyError:
+            continue
+    if member is None:
+        # case: member stored without exact match
+        for m in tf.getmembers():
+            if m.name.lstrip("./").rstrip("/") == path.rstrip("/"):
+                member = m
+                break
+    if member is None:
+        sys.stderr.write(f"path not found in layer: /{path}\n")
+        sys.exit(1)
+    if member.isdir():
+        sys.stderr.write(f"path is a directory: /{path}\n")
+        sys.exit(1)
+    f = tf.extractfile(member)
+    if f is None:
+        sys.stderr.write(f"cannot read path from layer: /{path}\n")
+        sys.exit(1)
+    sys.stdout.buffer.write(f.read())
+PY
+}
+
 main() {
   local cmd="${1:-}"
   shift || true
@@ -260,10 +599,33 @@ main() {
       shift || true
       cmd_fs "$fs_ref" "$@"
       ;;
+    find)
+      local find_ref="${1:-}"
+      shift || true
+      cmd_find "$find_ref" "$@"
+      ;;
     cat)
       local cat_ref="${1:-}"
       shift || true
       cmd_cat "$cat_ref" "$@"
+      ;;
+    layers)
+      cmd_layers "${1:-}"
+      ;;
+    layer-fs)
+      local lr="${1:-}"
+      shift || true
+      cmd_layer_fs "$lr" "$@"
+      ;;
+    layer-find)
+      local lr="${1:-}"
+      shift || true
+      cmd_layer_find "$lr" "$@"
+      ;;
+    layer-cat)
+      local lr="${1:-}"
+      shift || true
+      cmd_layer_cat "$lr" "$@"
       ;;
     export)
       local exp_ref="${1:-}"
