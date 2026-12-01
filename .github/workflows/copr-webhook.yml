@@ -1,6 +1,9 @@
-# Forward GitHub push events to COPR only for main (beta) and version tags.
-# Classic GitHub→COPR webhooks cannot filter by branch; feature-branch pushes
-# would rebuild endlessly. This workflow is the filter.
+# Trigger COPR rebuilds only for main (beta) and version tags (stable/rc).
+# Classic GitHub→COPR hooks cannot filter by branch. This workflow is the filter.
+#
+# COPR's /webhooks/github/ endpoint returns 400 on full Actions event.json
+# payloads, so we POST a minimal GitHub-shaped body for tags, and use the
+# /webhooks/custom/ URL for main (rebuilds package default committish).
 name: COPR webhook
 
 on:
@@ -21,7 +24,7 @@ jobs:
     name: Trigger COPR rebuild
     runs-on: ubuntu-24.04
     steps:
-      - name: POST GitHub push payload to COPR
+      - name: POST rebuild request to COPR
         env:
           COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
           DELIVERY: ${{ github.run_id }}-${{ github.run_attempt }}
@@ -32,18 +35,48 @@ jobs:
             echo "Package webhook URL: COPR → dsedgmen/devenv → Integrations (…/devenv-image-inspect/)" >&2
             exit 1
           fi
-          # GITHUB_EVENT_PATH is the runner-provided payload file (github.event_path
-          # is empty when mapped through env in some runners).
-          if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]]; then
-            echo "GITHUB_EVENT_PATH missing or not a file: '${GITHUB_EVENT_PATH:-}'" >&2
-            exit 1
+
+          # github URL → custom URL (same project id + uuid + package)
+          custom_url="${COPR_WEBHOOK_URL/\/webhooks\/github\//\/webhooks\/custom\/}"
+
+          echo "Ref: ${GITHUB_REF}  SHA: ${GITHUB_SHA}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            echo "Triggering COPR build for tag ${tag} via github webhook…"
+            payload="$(jq -nc \
+              --arg tag "$tag" \
+              --arg sha "$GITHUB_SHA" \
+              --arg repo "$GITHUB_REPOSITORY" \
+              '{
+                ref: ("refs/tags/" + $tag),
+                before: "0000000000000000000000000000000000000000",
+                after: $sha,
+                created: true,
+                deleted: false,
+                forced: false,
+                repository: {
+                  full_name: $repo,
+                  clone_url: ("https://github.com/" + $repo + ".git"),
+                  html_url: ("https://github.com/" + $repo),
+                  default_branch: "main"
+                },
+                pusher: { name: "github-actions" },
+                commits: []
+              }')"
+            resp="$(curl -sS -w '\n%{http_code}' -X POST \
+              -H "Content-Type: application/json" \
+              -H "X-GitHub-Event: push" \
+              -H "X-GitHub-Delivery: ${DELIVERY}" \
+              --data-binary "$payload" \
+              "${COPR_WEBHOOK_URL}")"
+          else
+            echo "Triggering COPR build for main via custom webhook…"
+            resp="$(curl -sS -w '\n%{http_code}' -X POST "${custom_url}")"
           fi
-          echo "Forwarding push for ${GITHUB_REF} to COPR (payload ${GITHUB_EVENT_PATH})…"
-          curl -fsS -X POST \
-            -H "Content-Type: application/json" \
-            -H "X-GitHub-Event: push" \
-            -H "X-GitHub-Delivery: ${DELIVERY}" \
-            --data-binary @"${GITHUB_EVENT_PATH}" \
-            "${COPR_WEBHOOK_URL}"
-          echo
+
+          body="$(printf '%s\n' "$resp" | head -n -1)"
+          code="$(printf '%s\n' "$resp" | tail -n 1)"
+          echo "COPR response (${code}): ${body}"
+          [[ "$code" =~ ^2 ]] || exit 1
           echo "COPR accepted webhook."
